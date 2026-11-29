@@ -52,6 +52,9 @@ class TabManager(
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private val liveViews = mutableMapOf<String, WebView>()
 
+    /** `tabId|url` → last time the sniffer offered it; keeps duplicate intercepts off the main thread. */
+    private val sniffedMediaUrls = ConcurrentHashMap<String, Long>()
+
     /**
      * Main-frame HTTP errors (4xx/5xx) waiting for the page to finish. Many
      * sites send a useful error body of their own, so the error page is only
@@ -523,10 +526,15 @@ class TabManager(
         mediaUrl: String,
         pageTitle: String,
         requestHeaders: Map<String, String> = emptyMap(),
-        mimeType: String = ""
+        mimeType: String = "",
+        contentLength: Long = -1L,
+        fileName: String = "",
+        source: com.rhnxdev.hzplayer.browser.media.MediaSource =
+            com.rhnxdev.hzplayer.browser.media.MediaSource.NETWORK,
     ) {
         val tab = _tabs.value.find { it.id == tabId } ?: return
         if (mediaUrl.isBlank()) return
+        if (isDuplicateSniff(tabId, mediaUrl)) return
 
         val finalHeaders = requestHeaders.toMutableMap()
         if (!finalHeaders.containsKey("User-Agent")) {
@@ -542,7 +550,10 @@ class TabManager(
             pageUrl = pageUrl,
             pageTitle = pageTitle.ifBlank { tab.title },
             requestHeaders = finalHeaders,
-            mimeType = mimeType
+            mimeType = mimeType,
+            contentLength = contentLength,
+            fileName = fileName,
+            source = source,
         )
 
         val currentMedia = tab.detectedMedia
@@ -550,17 +561,101 @@ class TabManager(
 
         val updatedList = MediaSnifferEngine.consolidateMediaTree(currentMedia + item)
         updateTab(tabId) { it.copy(detectedMedia = updatedList) }
+        markSniffed(tabId, mediaUrl)
 
-        if (item.mediaType == com.rhnxdev.hzplayer.browser.media.MediaType.STREAM_HLS || item.url.contains(".m3u8") || item.isMasterStream) {
-            scope.launch {
-                val parsedItem = MediaSnifferEngine.parseHlsQualities(item)
-                updateTab(tabId) { t ->
-                    val newList = t.detectedMedia.map { m ->
-                        if (m.id == item.id) parsedItem else m
-                    }
-                    t.copy(detectedMedia = MediaSnifferEngine.consolidateMediaTree(newList))
-                }
+        // A probe turns a bare URL into a real file: exact size, MIME, filename,
+        // and — for HLS — variants, audio track, live state and encryption.
+        val needsProbe = item.isStream || item.contentLength <= 0 || item.mimeType.isBlank()
+        if (needsProbe) enrichInBackground(tabId, item)
+    }
+
+    private fun isDuplicateSniff(tabId: String, url: String): Boolean {
+        val previous = sniffedMediaUrls["$tabId|$url"] ?: return false
+        return System.currentTimeMillis() - previous < 10_000
+    }
+
+    private fun markSniffed(tabId: String, url: String) {
+        val now = System.currentTimeMillis()
+        sniffedMediaUrls["$tabId|$url"] = now
+        if (sniffedMediaUrls.size > 400) {
+            sniffedMediaUrls.entries.removeAll { now - it.value > 60_000 }
+        }
+    }
+
+    /** Runs the HTTP probe off the main thread, then replaces the placeholder item. */
+    private fun enrichInBackground(tabId: String, item: com.rhnxdev.hzplayer.browser.media.DetectedMediaItem) {
+        scope.launch {
+            val enriched = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                MediaSnifferEngine.enrich(item)
             }
+            updateTab(tabId) { tab ->
+                if (tab.detectedMedia.none { it.id == item.id }) return@updateTab tab
+                val next = if (enriched == null) {
+                    tab.detectedMedia.filterNot { it.id == item.id }
+                } else {
+                    MediaSnifferEngine.consolidateMediaTree(
+                        tab.detectedMedia.map { if (it.id == item.id) enriched else it }
+                    )
+                }
+                tab.copy(detectedMedia = next)
+            }
+        }
+    }
+
+    /**
+     * Applies size/filename facts reported by the JS bridge to the matching row.
+     * A manifest's own `Content-Length` is the playlist size, so streams ignore it.
+     */
+    private fun applyMediaMetadata(tabId: String, url: String, length: Long, fileName: String) {
+        updateTab(tabId) { tab ->
+            val index = tab.detectedMedia.indexOfFirst { it.url == url }
+            if (index < 0) return@updateTab tab
+            val item = tab.detectedMedia[index]
+            val effectiveLength = if (!item.isStream && length > 0) length else item.contentLength
+            val effectiveName = fileName.takeIf { it.isNotBlank() }
+            if (effectiveLength == item.contentLength && effectiveName == null) return@updateTab tab
+
+            val updated = item.copy(
+                contentLength = effectiveLength,
+                formattedSize = MediaSnifferEngine.formatFileSize(effectiveLength),
+                extension = item.extension.ifBlank {
+                    effectiveName?.substringAfterLast('.', "")?.lowercase(java.util.Locale.ROOT).orEmpty()
+                },
+                title = if (item.title.isBlank() || item.title == "Media Stream") {
+                    effectiveName ?: item.title
+                } else {
+                    item.title
+                },
+            )
+            tab.copy(detectedMedia = tab.detectedMedia.toMutableList().also { it[index] = updated })
+        }
+    }
+
+    /**
+     * A blob: URL is not playable, but its size/type describe the row the page is
+     * actually playing. Attach them to the newest still-sizeless item from the
+     * same burst — the closest thing to MSE support a WebView offers.
+     */
+    private fun applyBlobMetadata(tabId: String, size: Long, mimeType: String) {
+        if (size <= 0) return
+        updateTab(tabId) { tab ->
+            val now = System.currentTimeMillis()
+            val index = tab.detectedMedia.indexOfLast {
+                it.contentLength <= 0 && !it.isStream && now - it.timestamp <= 5_000
+            }
+            if (index < 0) return@updateTab tab
+            val item = tab.detectedMedia[index]
+            val updated = item.copy(
+                contentLength = size,
+                formattedSize = MediaSnifferEngine.formatFileSize(size),
+                mimeType = item.mimeType.ifBlank { mimeType },
+                mediaType = if (mimeType.startsWith("audio/")) {
+                    com.rhnxdev.hzplayer.browser.media.MediaType.AUDIO
+                } else {
+                    item.mediaType
+                },
+            )
+            tab.copy(detectedMedia = tab.detectedMedia.toMutableList().also { it[index] = updated })
         }
     }
 
@@ -603,7 +698,26 @@ class TabManager(
                         enrichedHeaders["Cookie"] = cookie
                     }
                     scope.launch(Dispatchers.Main) {
-                        processCapturedMedia(id, mediaUrl, pageTitle, requestHeaders = enrichedHeaders, mimeType = mimeType)
+                        processCapturedMedia(
+                            id,
+                            mediaUrl,
+                            pageTitle,
+                            requestHeaders = enrichedHeaders,
+                            mimeType = mimeType,
+                            source = com.rhnxdev.hzplayer.browser.media.MediaSource.JS,
+                        )
+                    }
+                },
+                onMediaMetadata = { mediaUrl, contentLength, fileName ->
+                    val id = resolveTabId(wv) ?: return@MediaSnifferBridge
+                    scope.launch(Dispatchers.Main) {
+                        applyMediaMetadata(id, mediaUrl, contentLength, fileName)
+                    }
+                },
+                onBlobMedia = { _: String, size: Long, mimeType: String ->
+                    val id = resolveTabId(wv) ?: return@MediaSnifferBridge
+                    scope.launch(Dispatchers.Main) {
+                        applyBlobMetadata(id, size, mimeType)
                     }
                 },
                 onPlaybackStateChanged = { playing ->
@@ -669,8 +783,13 @@ class TabManager(
                         return WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
                     }
 
-                    if (MediaSnifferEngine.isMediaUrl(urlStr, reqHeaders)) {
-                        if (tabId != null) {
+                    // Top-level navigations are pages, not media. Sub-frames still
+                    // pass through here (isForMainFrame is false for them).
+                    val sniffableType = !request.isForMainFrame &&
+                        (resourceType == "media" || resourceType == "xmlhttprequest" || resourceType == "other")
+
+                    if (sniffableType && MediaSnifferEngine.isMediaUrl(urlStr, reqHeaders)) {
+                        if (tabId != null && !isDuplicateSniff(tabId, urlStr)) {
                             val enriched = reqHeaders.toMutableMap()
                             val cookie = android.webkit.CookieManager.getInstance().getCookie(urlStr)
                             if (!cookie.isNullOrBlank() &&
@@ -694,6 +813,8 @@ class TabManager(
                 // valid until this document commits (see onPageCommitVisible), so a
                 // stopped or failed navigation doesn't orphan the visible page.
                 snifferTokens[id] = SnifferToken(UUID.randomUUID().toString(), snifferTokens[id]?.current)
+                // A new document re-requests the same URLs; let them be sniffed again.
+                sniffedMediaUrls.keys.removeAll { it.startsWith("$id|") }
                 // The new document has no picker script and no selection left.
                 resetElementPickerState()
                 // A fresh navigation supersedes the previous page's failure.

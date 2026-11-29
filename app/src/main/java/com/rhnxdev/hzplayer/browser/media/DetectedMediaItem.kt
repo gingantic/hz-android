@@ -10,6 +10,15 @@ enum class MediaType {
     OTHER
 }
 
+/** Where the URL came from — decides how much the metadata can be trusted. */
+enum class MediaSource {
+    /** Native WebView request interception (real request headers available). */
+    NETWORK,
+
+    /** JS bridge (XHR/fetch response or DOM media element). */
+    JS
+}
+
 data class DetectedMediaQuality(
     val url: String,
     val resolution: String,
@@ -36,6 +45,21 @@ data class DetectedMediaItem(
     val subQualities: List<DetectedMediaQuality> = emptyList(),
     val childVariants: List<DetectedMediaItem> = emptyList(),
     val selectedQualityUrl: String? = null,
+    /** HLS live/event playlist — length is unknown and the manifest keeps changing. */
+    val isLive: Boolean = false,
+    /** `#EXT-X-KEY:METHOD=AES-128` — the downloader must fetch and apply the key. */
+    val isEncrypted: Boolean = false,
+    /** Separate audio rendition (`#EXT-X-MEDIA:TYPE=AUDIO`) for split A/V streams. */
+    val audioUrl: String? = null,
+    val audioLanguage: String? = null,
+    /** Video-only stream whose audio lives in [audioUrl]. */
+    val hasSplitAudioVideo: Boolean = false,
+    val frameRate: String? = null,
+    val codecs: String? = null,
+    val segmentCount: Int = 0,
+    /** [contentLength] was extrapolated from one segment instead of read from a header. */
+    val sizeIsEstimate: Boolean = false,
+    val source: MediaSource = MediaSource.NETWORK,
 ) {
     val isMasterStream: Boolean
         get() = subQualities.isNotEmpty() ||
@@ -49,6 +73,9 @@ data class DetectedMediaItem(
 
     val displayUrl: String
         get() = playUrl
+
+    val isStream: Boolean
+        get() = mediaType == MediaType.STREAM_HLS || mediaType == MediaType.STREAM_DASH
 
     val hasAuthInfo: Boolean
         get() = detectedTokens.isNotEmpty() || headers.keys.any {

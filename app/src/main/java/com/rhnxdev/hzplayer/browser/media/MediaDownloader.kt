@@ -11,6 +11,14 @@ import java.net.URLDecoder
 object MediaDownloader {
 
     fun downloadMedia(context: Context, item: DetectedMediaItem) {
+        // DownloadManager can only save the manifest text for an .m3u8, so HLS
+        // goes through the segment downloader instead.
+        if (item.isStream || item.url.contains(".m3u8", ignoreCase = true) ||
+            item.mediaType == MediaType.STREAM_HLS
+        ) {
+            HlsDownloader.start(context, item)
+            return
+        }
         try {
             val downloadUrl = item.displayUrl
             val uri = Uri.parse(downloadUrl)

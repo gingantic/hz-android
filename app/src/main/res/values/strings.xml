@@ -657,11 +657,19 @@
     <string name="browser_quality_dash">DASH Stream</string>
     <string name="browser_quality_media">MEDIA</string>
     <string name="browser_size_unknown">Unknown / Stream</string>
+    <string name="browser_size_estimated">~%1$s</string>
+    <string name="browser_badge_live">LIVE</string>
+    <string name="browser_badge_encrypted">AES</string>
     <!-- In-app browser — downloads -->
     <string name="browser_download_started">Started download: %1$s</string>
     <string name="browser_download_unavailable">Download service unavailable</string>
     <string name="browser_download_failed">Download failed: %1$s</string>
     <string name="browser_download_description">Downloading via HzPlayer Media Grabber</string>
+    <string name="browser_download_hls_started">Downloading stream: %1$s</string>
+    <string name="browser_download_hls_done">Saved to Downloads/HzPlayer/%1$s</string>
+    <string name="browser_download_hls_failed">Stream download failed: %1$s</string>
+    <string name="browser_download_stream_unsupported">Live or unsupported stream — cannot download</string>
+    <string name="browser_download_split_audio_unsupported">Separate audio track — cannot merge into one file</string>
     <!-- In-app browser — warnings -->
     <string name="browser_no_app_for_link">No app found to handle this link</string>
     <string name="browser_intent_link_blocked">Blocked app link (intent://)</string>

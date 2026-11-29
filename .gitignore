@@ -51,3 +51,6 @@ graphify-out/
 .vendor-tmp-media3/
 # Local network simulator for the emulator tests (servers, fixtures, certificates, logs)
 tools/
+
+# Decompiled third-party APK kept for reference while working on the media grabber
+reference/

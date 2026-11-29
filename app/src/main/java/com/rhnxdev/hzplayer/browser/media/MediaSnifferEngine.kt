@@ -6,22 +6,11 @@ import com.rhnxdev.hzplayer.core.util.AUDIO_EXTENSIONS
 import com.rhnxdev.hzplayer.core.util.VIDEO_EXTENSIONS
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.net.URLDecoder
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 object MediaSnifferEngine {
     private const val TAG = "MediaSnifferEngine"
-
-    private val httpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .followRedirects(true)
-            .build()
-    }
 
     private val IGNORED_DOMAINS = setOf(
         "google-analytics.com", "googletagmanager.com", "doubleclick.net",
@@ -39,6 +28,63 @@ object MediaSnifferEngine {
         Regex("""(?i)[?&](format|type)=(hls|m3u8|mpd|dash|mp4)""")
     )
 
+    // ── Playlist model ───────────────────────────────────────────
+
+    internal data class HlsKey(val method: String, val uri: String, val iv: String)
+
+    internal data class HlsSegment(
+        val url: String,
+        /** `#EXT-X-BYTERANGE` value verbatim (e.g. `1024@0`), null when absent. */
+        val byteRange: String?,
+        val key: HlsKey?,
+        val durationSeconds: Double,
+        val sequence: Long,
+    )
+
+    internal data class HlsRendition(
+        val groupId: String,
+        val type: String,
+        val url: String,
+        val language: String,
+        val name: String,
+        val isDefault: Boolean,
+    )
+
+    internal data class HlsVariant(
+        val url: String,
+        val resolution: String,
+        val bandwidth: Long,
+        val frameRate: String,
+        val codecs: String,
+        val audioGroup: String,
+    )
+
+    internal data class MasterPlaylist(
+        val variants: List<HlsVariant>,
+        val renditions: List<HlsRendition>,
+    ) {
+        fun audioFor(variant: HlsVariant): HlsRendition? {
+            val group = variant.audioGroup
+            if (group.isBlank()) return null
+            return renditions
+                .filter { it.type == "AUDIO" && it.groupId == group && it.url.isNotBlank() }
+                .let { list -> list.firstOrNull { it.isDefault } ?: list.firstOrNull() }
+        }
+    }
+
+    internal data class MediaPlaylist(
+        val segments: List<HlsSegment>,
+        val initSegment: String?,
+        val totalDuration: Double,
+        val isLive: Boolean,
+        val isEncrypted: Boolean,
+        val sequenceBase: Long,
+    ) {
+        val key: HlsKey? get() = segments.firstOrNull { it.key != null }?.key
+    }
+
+    // ── URL classification ───────────────────────────────────────
+
     /**
      * Quick check if a URL or request headers look like a media resource.
      */
@@ -48,7 +94,12 @@ object MediaSnifferEngine {
         val lowerUrl = url.lowercase(Locale.ROOT)
         if (IGNORED_DOMAINS.any { lowerUrl.contains(it) }) return false
 
-        // Check headers if present
+        // Segments of a stream already on the list would flood it with hundreds
+        // of rows and a probe each — only the manifest is worth showing. This
+        // runs before the path patterns, which match `/hls/` and `/dash/`.
+        val ext = getExtension(url).lowercase(Locale.ROOT)
+        if (isSegmentUrl(url, ext)) return false
+
         val contentTypeHeader = headers?.get("content-type") ?: headers?.get("Content-Type") ?: ""
         val acceptHeader = headers?.get("accept") ?: headers?.get("Accept") ?: ""
 
@@ -60,15 +111,12 @@ object MediaSnifferEngine {
             return true
         }
 
-        // Check file extension
-        val ext = getExtension(url).lowercase(Locale.ROOT)
         if (STATIC_ASSET_EXTENSIONS.contains(ext)) return false
 
         if (VIDEO_EXTENSIONS.contains(ext) || AUDIO_EXTENSIONS.contains(ext)) {
             return true
         }
 
-        // Check path keywords
         if (lowerUrl.contains(".m3u8") || lowerUrl.contains(".mpd") || lowerUrl.contains("/hls/") || lowerUrl.contains("/videoplayback")) {
             return true
         }
@@ -87,6 +135,25 @@ object MediaSnifferEngine {
         return false
     }
 
+    private val SEGMENT_KEYWORD_REGEX =
+        Regex("""(?i)(?:^|[/_.-])(?:seg|segment|chunk|part|frag|fragment)[-_]?\d+""")
+    private val SEGMENT_INDEX_REGEX = Regex("""(?i)[-_]\d{3,}\.(?:ts|m4s|m4f|aac)$""")
+
+    /**
+     * True for a fragment of a stream rather than a whole file. `m4s`/`m4f`
+     * never stand alone; a `.ts` is a segment only when its name follows the
+     * usual numbering schemes, so `movie.ts` is still offered.
+     */
+    internal fun isSegmentUrl(url: String, ext: String = getExtension(url).lowercase(Locale.ROOT)): Boolean {
+        if (ext == "m4s" || ext == "m4f") return true
+        if (ext != "ts" && ext != "aac" && ext != "mp4") return false
+        val path = url.substringBefore('?').substringBefore('#')
+        if (SEGMENT_KEYWORD_REGEX.containsMatchIn(path)) return true
+        // A plain numbered name is a segment for transport streams, but
+        // `movie-2024.mp4` is a real file.
+        return ext != "mp4" && SEGMENT_INDEX_REGEX.containsMatchIn(path)
+    }
+
     private val SECURITY_TOKEN_KEYS = setOf(
         "token", "auth", "hdnts", "key", "sig", "signature", "expires",
         "st", "et", "h", "hash", "v", "pass", "access_token", "jwt", "bearer", "ticket", "sec"
@@ -101,13 +168,41 @@ object MediaSnifferEngine {
         pageTitle: String,
         requestHeaders: Map<String, String> = emptyMap(),
         mimeType: String = "",
-        contentLength: Long = -1L
+        contentLength: Long = -1L,
+        fileName: String = "",
+        source: MediaSource = MediaSource.NETWORK,
     ): DetectedMediaItem {
         val ext = getExtension(rawUrl).lowercase(Locale.ROOT)
         val mediaType = determineMediaType(rawUrl, ext, mimeType)
-        val title = deriveTitle(rawUrl, pageTitle)
+        val title = deriveTitle(rawUrl, pageTitle, fileName)
         val formattedSize = formatFileSize(contentLength)
 
+        val mergedHeaders = buildPlaybackHeaders(rawUrl, pageUrl, requestHeaders)
+
+        return DetectedMediaItem(
+            url = rawUrl,
+            pageUrl = pageUrl,
+            title = title,
+            mimeType = mimeType.ifBlank { guessMimeType(ext, mediaType) },
+            mediaType = mediaType,
+            extension = ext,
+            contentLength = contentLength,
+            formattedSize = formattedSize,
+            headers = mergedHeaders,
+            detectedTokens = extractTokens(rawUrl),
+            source = source,
+        )
+    }
+
+    /**
+     * Headers a player/downloader needs, stripped of hop-by-hop and body-length
+     * fields that would be wrong for a different request.
+     */
+    internal fun buildPlaybackHeaders(
+        rawUrl: String,
+        pageUrl: String,
+        requestHeaders: Map<String, String>,
+    ): MutableMap<String, String> {
         val mergedHeaders = mutableMapOf<String, String>()
         val refererVal = requestHeaders["Referer"] ?: requestHeaders["referer"] ?: pageUrl
         if (refererVal.isNotBlank()) {
@@ -116,7 +211,8 @@ object MediaSnifferEngine {
 
         val forbidden = setOf(
             "host", "content-length", "connection", "accept-encoding",
-            "content-type", "transfer-encoding", "if-modified-since", "if-none-match", "range", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"
+            "content-type", "transfer-encoding", "if-modified-since", "if-none-match",
+            "range", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"
         )
 
         requestHeaders.forEach { (k, v) ->
@@ -143,21 +239,7 @@ object MediaSnifferEngine {
                 mergedHeaders["Cookie"] = liveCookie
             }
         }
-
-        val detectedTokens = extractTokens(rawUrl)
-
-        return DetectedMediaItem(
-            url = rawUrl,
-            pageUrl = pageUrl,
-            title = title,
-            mimeType = mimeType.ifBlank { guessMimeType(ext, mediaType) },
-            mediaType = mediaType,
-            extension = ext,
-            contentLength = contentLength,
-            formattedSize = formattedSize,
-            headers = mergedHeaders,
-            detectedTokens = detectedTokens
-        )
+        return mergedHeaders
     }
 
     /**
@@ -185,79 +267,372 @@ object MediaSnifferEngine {
         return tokens
     }
 
+    // ── Probing ──────────────────────────────────────────────────
+
     /**
-     * Asynchronously parse HLS `.m3u8` master playlist to extract multi-resolution streams.
-     * If a variant playlist was captured, attempts to probe network candidate master playlist URLs.
+     * Resolve real metadata for [item] and parse its manifest.
+     *
+     * @return the enriched item, or null when the probe proves the URL is an
+     *         HTML page (a soft-404) rather than media.
      */
-    suspend fun parseHlsQualities(item: DetectedMediaItem): DetectedMediaItem = withContext(Dispatchers.IO) {
-        val lowerUrl = item.url.lowercase(Locale.ROOT)
-        val isPossibleHls = item.mediaType == MediaType.STREAM_HLS || lowerUrl.contains(".m3u8") ||
-                MediaStreamDecoder.isDisguisedHlsStream(item.url, item.mimeType)
-        if (!isPossibleHls) {
-            return@withContext item
-        }
+    suspend fun enrich(item: DetectedMediaItem): DetectedMediaItem? {
+        if (item.url.startsWith("blob:") || item.url.startsWith("data:")) return item
+        val probe = MediaProbe.probe(item.url, item.headers) ?: return item
 
-        try {
-            val reqBuilder = Request.Builder().url(item.url)
-            item.headers.forEach { (k, v) ->
-                if (k.isNotBlank() && v.isNotBlank()) {
-                    reqBuilder.header(k, v)
-                }
-            }
+        if (isHtmlPage(probe, item)) return null
 
-            val response = httpClient.newCall(reqBuilder.build()).execute()
-            if (!response.isSuccessful) return@withContext item
+        val probedUrl = probe.finalUrl.ifBlank { item.url }
+        val mime = pickMime(item.mimeType, probe.contentType, probe.isHlsManifest, probe.isDashManifest)
+        val ext = probe.fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            .ifBlank { item.extension }
+        // A manifest's own Content-Length is the playlist size, not the media's.
+        val length = if (probe.manifest != null) -1L else probe.contentLength.takeIf { it > 0 } ?: item.contentLength
 
-            val body = response.body?.string() ?: return@withContext item
-            if (!body.contains("#EXTM3U")) return@withContext item
-
-            val qualities = parseM3u8Content(body, item.url)
-            if (qualities.isNotEmpty()) {
-                val sortedQualities = qualities.sortedByDescending { it.bitrate }
-                val bestQuality = sortedQualities.firstOrNull()
-                return@withContext item.copy(
-                    subQualities = sortedQualities,
-                    selectedQualityUrl = bestQuality?.url ?: item.url,
-                    qualityLabel = bestQuality?.resolution ?: item.qualityLabel
-                )
+        var enriched = item.copy(
+            url = probedUrl,
+            mimeType = mime,
+            extension = ext,
+            contentLength = length,
+            formattedSize = formatFileSize(length),
+            title = if (item.title.isBlank() || item.title == "Media Stream") {
+                probe.fileName.ifBlank { item.title }
             } else {
-                // If body has #EXTM3U but no variant streams (#EXT-X-STREAM-INF), it's a media playlist.
-                // Attempt to probe network candidate master playlist URLs to resolve master stream.
-                val candidateMasterUrls = generateCandidateMasterUrls(item.url)
-                for (candidateUrl in candidateMasterUrls) {
-                    try {
-                        val candidateReq = Request.Builder().url(candidateUrl)
-                        item.headers.forEach { (k, v) ->
-                            if (k.isNotBlank() && v.isNotBlank()) candidateReq.header(k, v)
-                        }
-                        val candidateResp = httpClient.newCall(candidateReq.build()).execute()
-                        if (candidateResp.isSuccessful) {
-                            val candidateBody = candidateResp.body?.string() ?: ""
-                            if (candidateBody.contains("#EXT-X-STREAM-INF:")) {
-                                val masterQualities = parseM3u8Content(candidateBody, candidateUrl)
-                                if (masterQualities.isNotEmpty()) {
-                                    val sorted = masterQualities.sortedByDescending { it.bitrate }
-                                    val best = sorted.firstOrNull()
-                                    Log.d(TAG, "Successfully resolved master playlist on network: $candidateUrl")
-                                    return@withContext item.copy(
-                                        url = candidateUrl,
-                                        selectedQualityUrl = best?.url ?: candidateUrl,
-                                        subQualities = sorted,
-                                        // Null when the playlist carries no RESOLUTION; the badge
-                                        // then falls back to the master-stream label in the UI.
-                                        qualityLabel = best?.resolution?.takeIf { it.isNotBlank() }
-                                    )
-                                }
-                            }
-                        }
-                    } catch (_: Exception) {}
+                item.title
+            },
+            mediaType = determineMediaType(probedUrl, ext, mime),
+        )
+
+        val manifest = probe.manifest ?: return enriched
+
+        if (probe.isHlsManifest) {
+            enriched = applyHlsManifest(enriched, manifest)
+        } else if (probe.isDashManifest) {
+            enriched = enriched.copy(
+                mediaType = MediaType.STREAM_DASH,
+                mimeType = "application/dash+xml",
+                isLive = Regex("""type\s*=\s*"dynamic"""", RegexOption.IGNORE_CASE).containsMatchIn(manifest),
+            )
+        }
+        return enriched
+    }
+
+    /**
+     * Drops obvious soft-404s: an HTML body returned for a URL that was only
+     * guessed to be media. Items detected by a real media MIME/extension are
+     * kept even if the server mislabels the type.
+     */
+    private fun isHtmlPage(probe: MediaProbe.Result, item: DetectedMediaItem): Boolean {
+        if (probe.contentType != "text/html") return false
+        if (item.mimeType.startsWith("video/") || item.mimeType.startsWith("audio/")) return false
+        if (item.mediaType != MediaType.OTHER) return false
+        if (VIDEO_EXTENSIONS.contains(item.extension) || AUDIO_EXTENSIONS.contains(item.extension)) return false
+        return true
+    }
+
+    private fun pickMime(current: String, probed: String, hls: Boolean, dash: Boolean): String = when {
+        hls -> "application/x-mpegURL"
+        dash -> "application/dash+xml"
+        probed.isNotBlank() && !probed.startsWith("text/") && probed != "application/octet-stream" -> probed
+        current.isNotBlank() -> current
+        else -> probed
+    }
+
+    private suspend fun applyHlsManifest(item: DetectedMediaItem, manifest: String): DetectedMediaItem {
+        val master = parseMasterPlaylist(manifest, item.url)
+        if (master.variants.isNotEmpty()) return applyMasterPlaylist(item, master, item.url)
+
+        val mediaItem = applyMediaPlaylist(item, parseMediaPlaylist(manifest, item.url))
+        return resolveSiblingMaster(mediaItem) ?: mediaItem
+    }
+
+    private suspend fun applyMasterPlaylist(
+        item: DetectedMediaItem,
+        master: MasterPlaylist,
+        baseUrl: String,
+    ): DetectedMediaItem {
+        val sorted = master.variants.sortedByDescending { it.bandwidth }
+        val qualities = sorted.map { variant ->
+            DetectedMediaQuality(
+                url = variant.url,
+                resolution = variant.resolution.ifBlank { "Auto" },
+                bitrate = variant.bandwidth,
+                label = buildQualityLabel(variant.resolution, variant.bandwidth, variant.frameRate),
+            )
+        }
+        val best = sorted.firstOrNull()
+        val audio = best?.let(master::audioFor)
+
+        var updated = item.copy(
+            url = baseUrl,
+            mediaType = MediaType.STREAM_HLS,
+            mimeType = "application/x-mpegURL",
+            subQualities = qualities,
+            selectedQualityUrl = best?.url ?: item.url,
+            qualityLabel = best?.resolution?.takeIf { it.isNotBlank() },
+            frameRate = best?.frameRate?.takeIf { it.isNotBlank() },
+            codecs = best?.codecs?.takeIf { it.isNotBlank() },
+            audioUrl = audio?.url,
+            audioLanguage = audio?.language?.takeIf { it.isNotBlank() },
+            hasSplitAudioVideo = audio != null,
+        )
+
+        // One extra request for the chosen variant gives live/encryption state
+        // and a size estimate — the two things a bare master playlist lacks.
+        val variantManifest = fetchManifest(best?.url ?: return updated, item.headers)
+        if (variantManifest != null) {
+            updated = applyMediaPlaylist(updated, parseMediaPlaylist(variantManifest, best?.url ?: baseUrl))
+        }
+        return updated
+    }
+
+    /**
+     * A variant playlist captured on its own usually has a master at a sibling
+     * path; probing the usual names recovers the full quality list.
+     */
+    private suspend fun resolveSiblingMaster(item: DetectedMediaItem): DetectedMediaItem? {
+        if (MediaStreamDecoder.isMasterStreamUrl(item.url, item.mimeType)) return null
+        for (candidateUrl in generateCandidateMasterUrls(item.url)) {
+            val candidate = MediaProbe.probe(candidateUrl, item.headers) ?: continue
+            if (!candidate.isHlsManifest) continue
+            val master = parseMasterPlaylist(candidate.manifest.orEmpty(), candidateUrl)
+            if (master.variants.isEmpty()) continue
+            Log.d(TAG, "Resolved master playlist on network: $candidateUrl")
+            return applyMasterPlaylist(item, master, candidateUrl)
+        }
+        return null
+    }
+
+    private suspend fun applyMediaPlaylist(item: DetectedMediaItem, media: MediaPlaylist): DetectedMediaItem {
+        var updated = item.copy(
+            mediaType = MediaType.STREAM_HLS,
+            mimeType = "application/x-mpegURL",
+            isLive = media.isLive,
+            isEncrypted = media.isEncrypted,
+            segmentCount = media.segments.size,
+            contentLength = -1L,
+            formattedSize = "",
+            sizeIsEstimate = false,
+        )
+
+        if (media.isLive || media.segments.isEmpty()) return updated
+
+        val estimated = estimateStreamSize(media, item.headers)
+        if (estimated > 0) {
+            updated = updated.copy(
+                contentLength = estimated,
+                formattedSize = formatFileSize(estimated),
+                sizeIsEstimate = true,
+            )
+        }
+        return updated
+    }
+
+    /**
+     * Total bytes ≈ first segment bytes × (playlist duration / first segment
+     * duration). A 5% margin covers the variance between segments; the result is
+     * flagged as an estimate by the caller.
+     */
+    private suspend fun estimateStreamSize(media: MediaPlaylist, headers: Map<String, String>): Long {
+        val first = media.segments.firstOrNull() ?: return -1L
+        val firstDuration = first.durationSeconds.takeIf { it > 0 } ?: return -1L
+        if (media.totalDuration <= 0) return -1L
+
+        val segmentLength = probeLength(first.url, headers, first.byteRange) ?: return -1L
+        if (segmentLength <= 0) return -1L
+        return (segmentLength * (media.totalDuration / firstDuration) * 1.05).toLong()
+    }
+
+    private suspend fun probeLength(url: String, headers: Map<String, String>, byteRange: String?): Long? {
+        // A byterange segment's own length is authoritative and already known.
+        byteRange?.substringBefore('@')?.toLongOrNull()?.let { if (it > 0) return it }
+        return MediaProbe.probe(url, headers, rangeEnd = 0)?.contentLength?.takeIf { it > 0 }
+    }
+
+    private suspend fun fetchManifest(url: String, headers: Map<String, String>): String? {
+        val probe = MediaProbe.probe(url, headers)
+        return probe?.manifest
+    }
+
+    // ── Playlist parsing ─────────────────────────────────────────
+
+    private val ATTRIBUTE_REGEX = Regex("""([A-Za-z0-9-]+)\s*=\s*("([^"]*)"|[^,]*)""")
+
+    internal fun parseAttributes(line: String): Map<String, String> {
+        val attrs = linkedMapOf<String, String>()
+        ATTRIBUTE_REGEX.findAll(line).forEach { match ->
+            val key = match.groupValues[1].uppercase(Locale.ROOT)
+            val quoted = match.groupValues[3]
+            val value = if (quoted.isNotEmpty()) quoted else match.groupValues[2].trim().trim('"')
+            attrs[key] = value
+        }
+        return attrs
+    }
+
+    internal fun parseMasterPlaylist(body: String, baseUrl: String): MasterPlaylist {
+        val variants = mutableListOf<HlsVariant>()
+        val renditions = mutableListOf<HlsRendition>()
+        var pendingStreamInf: Map<String, String>? = null
+
+        for (raw in body.lineSequence()) {
+            val line = raw.trim()
+            when {
+                line.startsWith("#EXT-X-MEDIA:", ignoreCase = true) -> {
+                    val attrs = parseAttributes(line.substringAfter(':'))
+                    val type = attrs["TYPE"].orEmpty().uppercase(Locale.ROOT)
+                    if (type == "AUDIO" || type == "SUBTITLES") {
+                        renditions += HlsRendition(
+                            groupId = attrs["GROUP-ID"].orEmpty(),
+                            type = type,
+                            url = resolveRelativeUrl(baseUrl, attrs["URI"].orEmpty()),
+                            language = attrs["LANGUAGE"].orEmpty(),
+                            name = attrs["NAME"].orEmpty(),
+                            isDefault = attrs["DEFAULT"].equals("YES", ignoreCase = true),
+                        )
+                    }
+                }
+
+                line.startsWith("#EXT-X-STREAM-INF:", ignoreCase = true) -> {
+                    pendingStreamInf = parseAttributes(line.substringAfter(':'))
+                }
+
+                !line.startsWith("#") && line.isNotBlank() -> {
+                    val attrs = pendingStreamInf ?: continue
+                    pendingStreamInf = null
+                    variants += HlsVariant(
+                        url = resolveRelativeUrl(baseUrl, line),
+                        resolution = attrs["RESOLUTION"].orEmpty(),
+                        bandwidth = (attrs["AVERAGE-BANDWIDTH"] ?: attrs["BANDWIDTH"] ?: "0").toLongOrNull() ?: 0L,
+                        frameRate = attrs["FRAME-RATE"].orEmpty(),
+                        codecs = attrs["CODECS"].orEmpty(),
+                        audioGroup = attrs["AUDIO"].orEmpty(),
+                    )
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse M3U8 playlist: ${e.message}")
+        }
+        return MasterPlaylist(variants, renditions)
+    }
+
+    internal fun parseMediaPlaylist(body: String, baseUrl: String): MediaPlaylist {
+        val segments = mutableListOf<HlsSegment>()
+        var initSegment: String? = null
+        var totalDuration = 0.0
+        var pendingDuration = 0.0
+        var pendingRange: String? = null
+        var currentKey: HlsKey? = null
+        var endList = false
+        var playlistType = ""
+        var sequenceBase = 0L
+        var nextSequence = 0L
+        var previousRangeEnd = 0L
+
+        for (raw in body.lineSequence()) {
+            val line = raw.trim()
+            when {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:", ignoreCase = true) -> {
+                    sequenceBase = line.substringAfter(':').trim().toLongOrNull() ?: 0L
+                    nextSequence = sequenceBase
+                }
+
+                line.startsWith("#EXT-X-PLAYLIST-TYPE:", ignoreCase = true) -> {
+                    playlistType = line.substringAfter(':').trim().uppercase(Locale.ROOT)
+                }
+
+                line.startsWith("#EXT-X-KEY:", ignoreCase = true) -> {
+                    val attrs = parseAttributes(line.substringAfter(':'))
+                    val method = attrs["METHOD"].orEmpty().uppercase(Locale.ROOT)
+                    currentKey = if (method.isBlank() || method == "NONE") {
+                        null
+                    } else {
+                        HlsKey(
+                            method = method,
+                            uri = resolveRelativeUrl(baseUrl, attrs["URI"].orEmpty()),
+                            iv = attrs["IV"].orEmpty(),
+                        )
+                    }
+                }
+
+                line.startsWith("#EXT-X-MAP:", ignoreCase = true) -> {
+                    val attrs = parseAttributes(line.substringAfter(':'))
+                    initSegment = attrs["URI"]?.takeIf { it.isNotBlank() }?.let { resolveRelativeUrl(baseUrl, it) }
+                }
+
+                line.startsWith("#EXT-X-BYTERANGE:", ignoreCase = true) -> {
+                    pendingRange = line.substringAfter(':').trim()
+                }
+
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    pendingDuration = line.substringAfter(':').substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                }
+
+                line.startsWith("#EXT-X-ENDLIST", ignoreCase = true) -> endList = true
+
+                !line.startsWith("#") && line.isNotBlank() -> {
+                    val range = pendingRange
+                    val offset = range?.substringAfter('@', "")?.toLongOrNull()
+                    val length = range?.substringBefore('@')?.toLongOrNull()
+                    val normalizedRange = when {
+                        range == null -> null
+                        offset != null -> range
+                        length != null -> "$length@$previousRangeEnd"
+                        else -> null
+                    }
+                    if (length != null) {
+                        previousRangeEnd = (offset ?: previousRangeEnd) + length
+                    }
+
+                    segments += HlsSegment(
+                        url = resolveRelativeUrl(baseUrl, line),
+                        byteRange = normalizedRange,
+                        key = currentKey,
+                        durationSeconds = pendingDuration,
+                        sequence = nextSequence++,
+                    )
+                    totalDuration += pendingDuration
+                    pendingDuration = 0.0
+                    pendingRange = null
+                }
+            }
         }
 
-        return@withContext item
+        val isLive = !endList && playlistType != "VOD"
+        val encrypted = segments.any { it.key?.method?.contains("AES") == true }
+        return MediaPlaylist(
+            segments = segments,
+            initSegment = initSegment,
+            totalDuration = totalDuration,
+            isLive = isLive,
+            isEncrypted = encrypted,
+            sequenceBase = sequenceBase,
+        )
+    }
+
+    /**
+     * Segments + key needed to download a finished stream. Null for live
+     * playlists (the manifest keeps changing) and for unparseable URLs.
+     */
+    internal suspend fun buildDownloadPlan(item: DetectedMediaItem): MediaPlaylist? = withContext(Dispatchers.IO) {
+        val url = item.selectedQualityUrl ?: item.url
+        val probe = MediaProbe.probe(url, item.headers) ?: return@withContext null
+        if (!probe.isHlsManifest) return@withContext null
+        val media = parseMediaPlaylist(probe.manifest.orEmpty(), probe.finalUrl.ifBlank { url })
+        media.takeIf { !it.isLive && it.segments.isNotEmpty() }
+    }
+
+    // ── Helpers ──────────────────────────────────────────────────
+
+    private fun buildQualityLabel(res: String, bandwidth: Long, frameRate: String): String {
+        val height = res.substringAfter("x", res).takeIf { it.isNotBlank() && it != res }
+        val resLabel = if (height != null) "${height}p" else res.ifBlank { "HD" }
+
+        val fps = frameRate.toDoubleOrNull()?.let { String.format(Locale.ROOT, "%.0f", it) }
+        val base = if (fps != null && fps != "30" && fps != "25") "$resLabel$fps" else resLabel
+
+        return if (bandwidth > 0) {
+            val mbps = String.format(Locale.ROOT, "%.1f Mbps", bandwidth / 1_000_000.0)
+            if (base.isNotBlank()) "$base ($mbps)" else mbps
+        } else {
+            base
+        }
     }
 
     private fun generateCandidateMasterUrls(url: String): List<String> {
@@ -295,56 +670,8 @@ object MediaSnifferEngine {
         }
     }
 
-    private fun parseM3u8Content(body: String, baseUrl: String): List<DetectedMediaQuality> {
-        val list = mutableListOf<DetectedMediaQuality>()
-        val lines = body.lines()
-
-        var currentResolution = ""
-        var currentBandwidth = 0L
-
-        for (i in lines.indices) {
-            val line = lines[i].trim()
-            if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                currentResolution = extractAttr(line, "RESOLUTION")
-                currentBandwidth = extractAttr(line, "BANDWIDTH").toLongOrNull() ?: 0L
-            } else if (!line.startsWith("#") && line.isNotBlank()) {
-                val targetUrl = resolveRelativeUrl(baseUrl, line)
-                val label = buildQualityLabel(currentResolution, currentBandwidth)
-                list.add(
-                    DetectedMediaQuality(
-                        url = targetUrl,
-                        resolution = currentResolution.ifBlank { "Auto" },
-                        bitrate = currentBandwidth,
-                        label = label
-                    )
-                )
-                currentResolution = ""
-                currentBandwidth = 0L
-            }
-        }
-
-        return list
-    }
-
-    private fun extractAttr(line: String, attrName: String): String {
-        val pattern = Regex("$attrName=([^,\\s\"]+|\"[^\"]+\")")
-        val match = pattern.find(line) ?: return ""
-        return match.groupValues[1].replace("\"", "")
-    }
-
-    private fun buildQualityLabel(res: String, bandwidth: Long): String {
-        val height = res.substringAfter("x", res).takeIf { it.isNotBlank() && it != res }
-        val resLabel = if (height != null) "${height}p" else res.ifBlank { "HD" }
-
-        return if (bandwidth > 0) {
-            val mbps = String.format(Locale.ROOT, "%.1f Mbps", bandwidth / 1_000_000.0)
-            if (resLabel.isNotBlank()) "$resLabel ($mbps)" else mbps
-        } else {
-            resLabel
-        }
-    }
-
     private fun resolveRelativeUrl(baseUrl: String, relativeUrl: String): String {
+        if (relativeUrl.isBlank()) return ""
         return try {
             val baseUri = Uri.parse(baseUrl)
             val resolved = if (relativeUrl.startsWith("http://") || relativeUrl.startsWith("https://")) {
@@ -405,7 +732,7 @@ object MediaSnifferEngine {
         }
     }
 
-    private fun deriveTitle(url: String, pageTitle: String): String {
+    private fun deriveTitle(url: String, pageTitle: String, fileName: String = ""): String {
         val cleanPageTitle = pageTitle.trim()
         if (cleanPageTitle.isNotBlank() &&
             !cleanPageTitle.equals("about:blank", ignoreCase = true) &&
@@ -415,10 +742,16 @@ object MediaSnifferEngine {
             return cleanPageTitle
         }
 
+        if (fileName.isNotBlank() && fileName.length > 3 &&
+            !fileName.startsWith("index.", true) && !fileName.startsWith("master.", true)
+        ) {
+            return fileName
+        }
+
         try {
             val cleanUrl = url.substringBefore('?').substringBefore('#')
-            val fileName = cleanUrl.substringAfterLast('/')
-            val decoded = URLDecoder.decode(fileName, "UTF-8")
+            val lastSegment = cleanUrl.substringAfterLast('/')
+            val decoded = URLDecoder.decode(lastSegment, "UTF-8")
             if (decoded.isNotBlank() && decoded.length > 3 && !decoded.startsWith("index.") && !decoded.startsWith("master.")) {
                 return decoded
             }

@@ -365,17 +365,38 @@ private fun MinimalistMediaItemCard(
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+
+                    if (item.isLive) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        StreamBadge(
+                            text = stringResource(R.string.browser_badge_live),
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (item.isEncrypted) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        StreamBadge(
+                            text = stringResource(R.string.browser_badge_encrypted),
+                            color = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
                 }
 
-                // File size pill
+                // File size pill — estimated sizes are marked with a tilde.
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
                     shape = RoundedCornerShape(6.dp)
                 ) {
+                    val sizeText = when {
+                        item.formattedSize.isBlank() -> stringResource(R.string.browser_size_unknown)
+                        item.sizeIsEstimate -> stringResource(R.string.browser_size_estimated, item.formattedSize)
+                        else -> item.formattedSize
+                    }
                     Text(
-                        text = item.formattedSize.ifBlank { stringResource(R.string.browser_size_unknown) },
+                        text = sizeText,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -751,5 +772,22 @@ private fun displayQuality(item: DetectedMediaItem): String {
             val ext = item.extension.uppercase()
             if (ext.isNotBlank()) ext else stringResource(R.string.browser_quality_media)
         }
+    }
+}
+
+/** Compact status chip (LIVE / AES) next to the title. */
+@Composable
+private fun StreamBadge(text: String, color: androidx.compose.ui.graphics.Color) {
+    Surface(
+        color = color.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(4.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = color,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
+        )
     }
 }
