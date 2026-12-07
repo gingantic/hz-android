@@ -8,6 +8,7 @@ import com.rhnxdev.hzplayer.domain.model.StreamHistoryItem
 import com.rhnxdev.hzplayer.domain.model.SortDirection
 import com.rhnxdev.hzplayer.domain.model.SortType
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 import androidx.compose.runtime.Immutable
 
 @Immutable
@@ -46,6 +47,8 @@ data class NetworkUiState(
     val sortDirection: SortDirection = SortDirection.ASCENDING,
     val isMediaMode: Boolean = false,
     val mediaTypeFilter: FileMediaTypeFilter = FileMediaTypeFilter.ALL,
+    /** List or thumbnail grid in the server browser; density comes from [thumbnailSize]. */
+    val browseViewMode: ViewMode = ViewMode.GRID,
     /** Leading width share of a row's preview thumbnail. */
     val thumbnailSize: ThumbnailSize = ThumbnailSize.LARGE,
     val isHomeListView: Boolean = false,

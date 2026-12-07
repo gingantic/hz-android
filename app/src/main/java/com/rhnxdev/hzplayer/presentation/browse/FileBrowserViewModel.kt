@@ -36,6 +36,7 @@ import com.rhnxdev.hzplayer.domain.model.SortDirection
 import com.rhnxdev.hzplayer.domain.model.SortType
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
 import com.rhnxdev.hzplayer.domain.model.VideoItem
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 import com.rhnxdev.hzplayer.domain.repository.ArchiveEntry
 import com.rhnxdev.hzplayer.domain.repository.ArchiveRepository
 import com.rhnxdev.hzplayer.domain.repository.FileRepository
@@ -171,6 +172,11 @@ class FileBrowserViewModel @Inject constructor(
         viewModelScope.launch {
             userPrefs.getThumbnailSize(sortKey).collect { size ->
                 _uiState.update { it.copy(thumbnailSize = size) }
+            }
+        }
+        viewModelScope.launch {
+            userPrefs.getViewMode(sortKey).collect { mode ->
+                _uiState.update { it.copy(viewMode = mode) }
             }
         }
         viewModelScope.launch {
@@ -752,6 +758,11 @@ class FileBrowserViewModel @Inject constructor(
     fun onThumbnailSizeChanged(size: ThumbnailSize) {
         _uiState.update { it.copy(thumbnailSize = size) }
         viewModelScope.launch { userPrefs.setThumbnailSize(sortKey, size) }
+    }
+
+    fun onViewModeChanged(mode: ViewMode) {
+        _uiState.update { it.copy(viewMode = mode) }
+        viewModelScope.launch { userPrefs.setViewMode(sortKey, mode) }
     }
 
     fun onSearchToggle() = search.toggle()

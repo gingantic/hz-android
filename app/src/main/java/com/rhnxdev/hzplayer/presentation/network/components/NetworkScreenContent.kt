@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -64,9 +65,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.unit.dp
 import com.rhnxdev.hzplayer.R
+import com.rhnxdev.hzplayer.core.components.BrowseScrollState
 import com.rhnxdev.hzplayer.core.components.DirectoryBrowsePane
 import com.rhnxdev.hzplayer.core.components.DirectoryHeader
 import com.rhnxdev.hzplayer.core.components.FileItemData
+import com.rhnxdev.hzplayer.core.components.asBrowseScrollState
 import com.rhnxdev.hzplayer.core.designsystem.HzPlayerIcons
 import com.rhnxdev.hzplayer.core.designsystem.LocalMiniPlayerInset
 import com.rhnxdev.hzplayer.core.designsystem.Spacing
@@ -82,6 +85,7 @@ import com.rhnxdev.hzplayer.domain.model.RemoteFileItem
 import com.rhnxdev.hzplayer.domain.model.ServerConfig
 import com.rhnxdev.hzplayer.domain.model.StreamHistoryItem
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 import com.rhnxdev.hzplayer.presentation.network.NetworkUiState
 import com.rhnxdev.hzplayer.presentation.network.RemoteDirectoryLayer
 import com.rhnxdev.hzplayer.presentation.network.components.ServerCard
@@ -475,6 +479,7 @@ internal fun ServerBrowseStackContent(
                     mediaMode = uiState.isMediaMode,
                     mediaTypeFilter = uiState.mediaTypeFilter,
                     thumbnailSize = uiState.thumbnailSize,
+                    viewMode = uiState.browseViewMode,
                     onFolderClicked = if (isTop) onFolderClicked else noopFolder,
                     onFileClicked = if (isTop) onFileClicked else noopFolder,
                     onBreadcrumbClicked = if (isTop) onBreadcrumbClicked else noopBreadcrumb,
@@ -544,6 +549,7 @@ private fun RemoteDirectoryLayerView(
     mediaMode: Boolean,
     mediaTypeFilter: FileMediaTypeFilter,
     thumbnailSize: ThumbnailSize,
+    viewMode: ViewMode,
     onFolderClicked: (RemoteFileItem) -> Unit,
     onFileClicked: (RemoteFileItem) -> Unit,
     onBreadcrumbClicked: (String) -> Unit,
@@ -576,34 +582,43 @@ private fun RemoteDirectoryLayerView(
             firstVisibleItemScrollOffset = 0,
         )
     }
+    val gridState = remember<LazyGridState>(layer.path) {
+        LazyGridState(
+            firstVisibleItemIndex = initialIndex,
+            firstVisibleItemScrollOffset = 0,
+        )
+    }
+    // One set of effects drives whichever layout is active. The saved index is an item
+    // index in both, so switching layout keeps roughly the same item at the top.
+    val scroll: BrowseScrollState = remember(viewMode, listState, gridState) {
+        if (viewMode == ViewMode.GRID) gridState.asBrowseScrollState() else listState.asBrowseScrollState()
+    }
 
-    // On rotation the LazyListState is reused (keyed only on layer.path), so the
-    // constructor values don't apply again. LazyColumn re-lays out with the new
+    // On rotation the lazy state is reused (keyed only on layer.path), so the
+    // constructor values don't apply again. The layout re-measures with the new
     // viewport height and may auto-scroll backward when the saved index is near the
     // end — it pulls back to fill the taller/shorter screen (end-clamping).
-    // Fix: if "isAtEnd" was saved, jump to the absolute last item so LazyColumn
+    // Fix: if "isAtEnd" was saved, jump to the absolute last item so the layout
     // applies its natural end-anchor. Otherwise restore the exact saved index.
     val currentOrientation = LocalConfiguration.current.orientation
-    androidx.compose.runtime.LaunchedEffect(currentOrientation, layer.path) {
-        val total = listState.layoutInfo.totalItemsCount
-        if (getScrollStateIsAtEnd(layer.path) && total > 0) {
-            listState.scrollToItem(total - 1, 0)
+    androidx.compose.runtime.LaunchedEffect(currentOrientation, layer.path, scroll) {
+        if (getScrollStateIsAtEnd(layer.path) && scroll.totalItemsCount > 0) {
+            scroll.scrollToItem(scroll.totalItemsCount - 1, 0)
         } else {
             val savedIndex = getScrollState(layer.path).first
-            listState.scrollToItem(savedIndex, 0)
+            scroll.scrollToItem(savedIndex, 0)
         }
     }
 
-    androidx.compose.runtime.LaunchedEffect(listState, layer.path) {
+    androidx.compose.runtime.LaunchedEffect(scroll, layer.path) {
         var wasScrolling = false
         androidx.compose.runtime.snapshotFlow {
-            listState.isScrollInProgress to listState.firstVisibleItemIndex
+            scroll.isScrollInProgress to scroll.firstVisibleItemIndex
         }
         .collect { (isScrolling, index) ->
             if (isScrolling || wasScrolling) {
-                val info = listState.layoutInfo
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val isAtEnd = info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 1
+                val isAtEnd = scroll.totalItemsCount > 0 &&
+                    scroll.lastVisibleItemIndex >= scroll.totalItemsCount - 1
                 saveScrollState(layer.path, index, 0, isAtEnd)
             }
             wasScrolling = isScrolling
@@ -615,34 +630,33 @@ private fun RemoteDirectoryLayerView(
     // never report true, keeping the FAB available.
     // Keyed on isTopLayer: a covered layer keeps the callback captured when it was top,
     // so it would otherwise report stale end state after back navigation.
-    androidx.compose.runtime.LaunchedEffect(listState, layer.path, isTopLayer) {
+    androidx.compose.runtime.LaunchedEffect(scroll, layer.path, isTopLayer) {
         androidx.compose.runtime.snapshotFlow {
-            listState.canScrollBackward && !listState.canScrollForward
+            scroll.canScrollBackward && !scroll.canScrollForward
         }.collect { onListAtEndChanged(it) }
     }
 
     // Report scroll start and stop so the Play All FAB can hide while the list moves.
-    androidx.compose.runtime.LaunchedEffect(listState, layer.path) {
-        androidx.compose.runtime.snapshotFlow { listState.isScrollInProgress }
+    androidx.compose.runtime.LaunchedEffect(scroll, layer.path) {
+        androidx.compose.runtime.snapshotFlow { scroll.isScrollInProgress }
             .collect { onScrollingChanged(it) }
     }
     // Clear the flag when this layer leaves composition mid-scroll. Back navigation keeps the
     // layer below composed, and it never emits again, so nothing else would reset the flag.
-    androidx.compose.runtime.DisposableEffect(listState, layer.path) {
+    androidx.compose.runtime.DisposableEffect(scroll, layer.path) {
         onDispose { onScrollingChanged(false) }
     }
 
     // When the full-screen overlay (video/audio player) closes, the underlying
     // list may have been re-anchored by the viewport resize while it was hidden.
     // Snap the top layer back using the same end-aware logic as the rotation effect.
-    androidx.compose.runtime.LaunchedEffect(fullScreenOverlay) {
+    androidx.compose.runtime.LaunchedEffect(fullScreenOverlay, scroll) {
         if (!fullScreenOverlay && isTopLayer) {
-            val total = listState.layoutInfo.totalItemsCount
-            if (getScrollStateIsAtEnd(layer.path) && total > 0) {
-                listState.scrollToItem(total - 1, 0)
+            if (getScrollStateIsAtEnd(layer.path) && scroll.totalItemsCount > 0) {
+                scroll.scrollToItem(scroll.totalItemsCount - 1, 0)
             } else {
                 val savedIndex = getScrollState(layer.path).first
-                listState.scrollToItem(savedIndex, 0)
+                scroll.scrollToItem(savedIndex, 0)
             }
         }
     }
@@ -681,14 +695,14 @@ private fun RemoteDirectoryLayerView(
             isSearchActive = isSearchActive,
             mediaMode = mediaMode,
             thumbnailSize = thumbnailSize,
+            viewMode = viewMode,
             onItemClick = { data ->
                 // Snapshot scroll position NOW — before navigation fires isFullScreen=true,
                 // which hides the nav bar/rail, resizes the viewport, and causes the
-                // LazyColumn to scroll backward to fill the new empty space at the bottom/side.
-                val info = listState.layoutInfo
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val isAtEnd = info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 1
-                saveScrollState(layer.path, listState.firstVisibleItemIndex, 0, isAtEnd)
+                // lazy layout to scroll backward to fill the new empty space.
+                val isAtEnd = scroll.totalItemsCount > 0 &&
+                    scroll.lastVisibleItemIndex >= scroll.totalItemsCount - 1
+                saveScrollState(layer.path, scroll.firstVisibleItemIndex, 0, isAtEnd)
                 val item = layer.items.find { it.path == data.path } ?: return@DirectoryBrowsePane
                 if (data.isDirectory) onFolderClicked(item)
                 else onFileClicked(item)
@@ -709,6 +723,7 @@ private fun RemoteDirectoryLayerView(
             onToggleSelect = onToggleSelect?.let { callback -> { data -> callback(data.path) } },
             onVisibleKeysChanged = onVisibleKeysChanged,
             listState = listState,
+            gridState = gridState,
             modifier = Modifier.weight(1f).fillMaxSize(),
         )
     }

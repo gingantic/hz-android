@@ -185,6 +185,8 @@ fun NetworkScreen(
                         onMediaTypeFilterChanged = viewModel::onMediaTypeFilterChanged,
                         thumbnailSize = uiState.thumbnailSize,
                         onThumbnailSizeChanged = viewModel::onThumbnailSizeChanged,
+                        viewMode = uiState.browseViewMode,
+                        onViewModeChanged = viewModel::onBrowseViewModeChanged,
                         availableSortTypes = listOf(
                             SortType.TITLE,
                             SortType.DATE_MODIFIED,

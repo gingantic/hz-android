@@ -111,29 +111,17 @@ fun FileItemCard(
     onLongClick: (() -> Unit)? = null,
 ) {
 
-    val subtitle = when {
-        isDirectory && subfolderCount >= 0 && fileCount >= 0 -> if (mediaMode) {
-            stringResource(R.string.folder_badge_media, subfolderCount, mediaCount)
-        } else {
-            stringResource(R.string.folder_badge, subfolderCount, fileCount)
-        }
-        isDirectory -> "- items"
-        durationMs > 0 -> {
-            val sizeOrResolution = if (resolution != null) resolution else {
-                if (fileSize > 0) formatFileSize(fileSize) else "- bytes"
-            }
-            if (playbackPositionMs > 0) {
-                "$sizeOrResolution • ${formatDuration(playbackPositionMs)} / ${formatDuration(durationMs)}"
-            } else {
-                "$sizeOrResolution • ${formatDuration(durationMs)}"
-            }
-        }
-        else -> {
-            if (resolution != null) resolution
-            else if (fileSize > 0) formatFileSize(fileSize)
-            else "- bytes"
-        }
-    }
+    val subtitle = fileItemSubtitle(
+        isDirectory = isDirectory,
+        fileSize = fileSize,
+        subfolderCount = subfolderCount,
+        fileCount = fileCount,
+        mediaCount = mediaCount,
+        mediaMode = mediaMode,
+        durationMs = durationMs,
+        playbackPositionMs = playbackPositionMs,
+        resolution = resolution,
+    )
 
     // M3's Card(onClick = …) has no long-press and its own clickable swallows a second one,
     // so the non-clickable Card is used with combinedClickable.
@@ -437,6 +425,46 @@ private fun SpecialFolderIcon(
                 .offset(y = size * 0.09f),
             tint = Color.White,
         )
+    }
+}
+
+/**
+ * Subtitle line shared by the list row and the grid tile.
+ *
+ * @param resolution — shown in place of the size when the file reports one
+ */
+@Composable
+internal fun fileItemSubtitle(
+    isDirectory: Boolean,
+    fileSize: Long,
+    subfolderCount: Int = -1,
+    fileCount: Int = -1,
+    mediaCount: Int = -1,
+    mediaMode: Boolean = false,
+    durationMs: Long = 0,
+    playbackPositionMs: Long = 0,
+    resolution: String? = null,
+): String = when {
+    isDirectory && subfolderCount >= 0 && fileCount >= 0 -> if (mediaMode) {
+        stringResource(R.string.folder_badge_media, subfolderCount, mediaCount)
+    } else {
+        stringResource(R.string.folder_badge, subfolderCount, fileCount)
+    }
+    isDirectory -> "- items"
+    durationMs > 0 -> {
+        val sizeOrResolution = if (resolution != null) resolution else {
+            if (fileSize > 0) formatFileSize(fileSize) else "- bytes"
+        }
+        if (playbackPositionMs > 0) {
+            "$sizeOrResolution • ${formatDuration(playbackPositionMs)} / ${formatDuration(durationMs)}"
+        } else {
+            "$sizeOrResolution • ${formatDuration(durationMs)}"
+        }
+    }
+    else -> {
+        if (resolution != null) resolution
+        else if (fileSize > 0) formatFileSize(fileSize)
+        else "- bytes"
     }
 }
 

@@ -729,6 +729,8 @@
     <string name="view_mode_list_desc">Compact with file details</string>
     <string name="view_mode_grid">Grid</string>
     <string name="view_mode_media">Media</string>
+    <string name="view_mode_all">All</string>
+    <string name="view_mode_content_title">Content</string>
     <string name="view_mode_media_desc">16:9 thumbnail previews</string>
     <string name="sort_order_title">Sort Order</string>
     <string name="filter_by_type_title">Filter by Media</string>

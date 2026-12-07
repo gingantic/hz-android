@@ -1,6 +1,8 @@
 package com.rhnxdev.hzplayer.core.components
 
 import androidx.compose.foundation.background
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
@@ -27,7 +29,7 @@ fun ThumbnailPlaceholder(
         MediaType.VIDEO -> HzPlayerIcons.Video
         MediaType.AUDIO -> HzPlayerIcons.Audio
         MediaType.FOLDER -> HzPlayerIcons.Folder
-        MediaType.FILE -> HzPlayerIcons.Audio
+        MediaType.FILE -> Icons.AutoMirrored.Filled.InsertDriveFile
     }
 
     val primary = MaterialTheme.colorScheme.primary

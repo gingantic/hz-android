@@ -34,6 +34,7 @@ import com.rhnxdev.hzplayer.domain.model.FileMediaTypeFilter
 import com.rhnxdev.hzplayer.domain.model.SortDirection
 import com.rhnxdev.hzplayer.domain.model.SortType
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 import com.rhnxdev.hzplayer.presentation.browse.FileBrowserUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,6 +46,7 @@ fun FileBrowserTopBarActions(
     onSortChanged: (SortType, SortDirection) -> Unit,
     onMediaTypeFilterChanged: (FileMediaTypeFilter) -> Unit,
     onThumbnailSizeChanged: (ThumbnailSize) -> Unit,
+    onViewModeChanged: (ViewMode) -> Unit,
     onRefresh: () -> Unit,
     onCreateFolder: (String) -> Unit,
 ) {
@@ -154,6 +156,8 @@ fun FileBrowserTopBarActions(
             onMediaTypeFilterChanged = onMediaTypeFilterChanged,
             thumbnailSize = uiState.thumbnailSize,
             onThumbnailSizeChanged = onThumbnailSizeChanged,
+            viewMode = uiState.viewMode,
+            onViewModeChanged = onViewModeChanged,
             onDismissRequest = { showViewSortSheet = false },
         )
     }

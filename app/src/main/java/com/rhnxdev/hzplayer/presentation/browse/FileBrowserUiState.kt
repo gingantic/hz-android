@@ -7,6 +7,7 @@ import com.rhnxdev.hzplayer.domain.model.FolderItem
 import com.rhnxdev.hzplayer.domain.model.SortDirection
 import com.rhnxdev.hzplayer.domain.model.SortType
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 
 import androidx.compose.runtime.Immutable
 
@@ -58,6 +59,8 @@ data class FileBrowserUiState(
     val sortDirection: SortDirection = SortDirection.ASCENDING,
     /** When true, browsing shows only video files (+ folders) as large thumbnails. */
     val isMediaMode: Boolean = false,
+    /** List or thumbnail grid; grid density comes from [thumbnailSize]. */
+    val viewMode: ViewMode = ViewMode.GRID,
     /** Leading width share of a row's preview thumbnail. */
     val thumbnailSize: ThumbnailSize = ThumbnailSize.LARGE,
     val mediaTypeFilter: FileMediaTypeFilter = FileMediaTypeFilter.ALL,

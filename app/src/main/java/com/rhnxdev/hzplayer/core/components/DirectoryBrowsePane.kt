@@ -5,7 +5,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -32,8 +39,11 @@ import com.rhnxdev.hzplayer.core.thumbnail.VideoFrame
 import com.rhnxdev.hzplayer.core.util.formatDuration
 import com.rhnxdev.hzplayer.core.util.formatFileSize
 import com.rhnxdev.hzplayer.core.util.isArchiveExtension
+import com.rhnxdev.hzplayer.core.util.isAudioMedia
 import com.rhnxdev.hzplayer.core.util.isVideoMedia
+import com.rhnxdev.hzplayer.domain.model.MediaType
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 
 import androidx.compose.runtime.Immutable
 
@@ -77,6 +87,8 @@ data class FileItemData(
  * @param onRefresh    called on pull-to-refresh gesture
  * @param onRetry      called on "Retry" button from error state
  * @param listState    external LazyListState for scroll persistence
+ * @param gridState    external LazyGridState for grid scroll persistence
+ * @param viewMode     list or thumbnail grid; grid density comes from [thumbnailSize]
  * @param selectionMode  true while multi-select mode is open (even when 0 items are selected)
  * @param selectedKeys   paths of multi-selected items
  * @param onLongPressItem  starts selection on long-press; null disables multi-select
@@ -99,6 +111,8 @@ fun DirectoryBrowsePane(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     mediaMode: Boolean = false,
+    /** List or thumbnail grid; grid density comes from [thumbnailSize]. */
+    viewMode: ViewMode = ViewMode.LIST,
     /** Leading width share of a row's preview thumbnail. */
     thumbnailSize: ThumbnailSize = ThumbnailSize.LARGE,
     onPlayAsAudio: ((FileItemData) -> Unit)? = null,
@@ -113,7 +127,8 @@ fun DirectoryBrowsePane(
     onLongPressItem: ((FileItemData) -> Unit)? = null,
     onToggleSelect: ((FileItemData) -> Unit)? = null,
     onVisibleKeysChanged: ((Set<String>) -> Unit)? = null,
-    listState: androidx.compose.foundation.lazy.LazyListState? = null,
+    listState: LazyListState? = null,
+    gridState: LazyGridState? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = Spacing.sm),
     emptyTitle: String = "This folder is empty",
     emptySubtitle: String = "Nothing to show here.",
@@ -219,86 +234,179 @@ fun DirectoryBrowsePane(
                 }
             }
             else -> {
-                val actualListState = listState ?: androidx.compose.foundation.lazy.rememberLazyListState()
-                LazyColumn(
-                    state = actualListState,
-                    modifier = Modifier.fillMaxSize().verticalScrollbar(actualListState, hitAreaWidth = DENSE_HIT_AREA_WIDTH),
-                    contentPadding = contentPadding,
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(displayItems, key = { it.id }) { item ->
-                        val onItemClicked = remember(item, onItemClick, selectionMode, onToggleSelect) {
-                            if (selectionMode && onToggleSelect != null) {
-                                { onToggleSelect(item) }
-                            } else {
-                                { onItemClick(item) }
-                            }
-                        }
-                        val thumbnail: @Composable (() -> Unit)? = if (mediaMode && !item.isDirectory) {
-                            remember(item.playbackUri, item.path, item.dateModified, item.name) {
-                                @Composable {
-                                    AsyncImage(
-                                        model = VideoFrame(item.playbackUri ?: item.path, item.dateModified),
-                                        contentDescription = item.name,
-                                        modifier = Modifier.fillMaxSize(),
-                                        contentScale = ContentScale.Crop,
-                                    )
+                if (viewMode == ViewMode.GRID) {
+                    val actualGridState = gridState ?: rememberLazyGridState()
+                    LazyVerticalGrid(
+                        state = actualGridState,
+                        columns = GridCells.Fixed(thumbnailSize.columns),
+                        modifier = Modifier.fillMaxSize().verticalScrollbar(actualGridState, hitAreaWidth = DENSE_HIT_AREA_WIDTH),
+                        contentPadding = PaddingValues(Spacing.sm),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        gridItems(displayItems, key = { it.path }) { item ->
+                            val onItemClicked = remember(item, onItemClick, selectionMode, onToggleSelect) {
+                                if (selectionMode && onToggleSelect != null) {
+                                    { onToggleSelect(item) }
+                                } else {
+                                    { onItemClick(item) }
                                 }
                             }
-                        } else null
 
-                        FileItemCard(
-                            name = item.name,
-                            isDirectory = item.isDirectory,
-                            fileSize = item.fileSize,
-                            childCount = item.childCount,
-                            subfolderCount = item.subfolderCount,
-                            fileCount = item.fileCount,
-                            mediaCount = item.mediaCount,
-                            mediaMode = mediaMode,
-                            thumbnailWidth = thumbnailSize.rowThumbnailWidth,
-                            mimeType = item.mimeType,
-                            onClick = onItemClicked,
-                            marqueeTitle = true,
-                            durationMs = item.durationMs,
-                            playbackPositionMs = item.playbackPositionMs,
-                            leadingThumbnail = thumbnail,
-                            resolution = if (mediaMode) item.resolution else null,
-                            isNew = !item.isDirectory && item.dateAdded > 0L && (System.currentTimeMillis() / 1000L - item.dateAdded < 3600L),
-                            onPropertiesClick = { propertiesItem = item },
-                            onPlayAllClick = if (onPlayAllFolder != null && (item.isDirectory || isArchiveExtension(item.name))) {
-                                { onPlayAllFolder(item) }
-                            } else null,
-                            onPlayAsAudioClick = if (onPlayAsAudio != null && !item.isDirectory &&
-                                (isVideoMedia(item.name, item.mimeType) || item.durationMs > 0)
-                            ) {
-                                { onPlayAsAudio(item) }
-                            } else null,
-                            onCutClick = if (onCutItem != null) {
-                                { onCutItem(item) }
-                            } else null,
-                            onCopyClick = if (onCopyItem != null) {
-                                { onCopyItem(item) }
-                            } else null,
-                            onDeleteClick = if (onDeleteItem != null) {
-                                { onDeleteItem(item) }
-                            } else null,
-                            isFavorite = quickAccessPaths.contains(item.path),
-                            onFavoriteClick = if (item.isDirectory && onToggleFavorite != null) {
-                                { onToggleFavorite(item) }
-                            } else null,
-                            selectionMode = selectionMode,
-                            selected = item.path in selectedKeys,
-                            onLongClick = if (onLongPressItem != null) {
-                                { onLongPressItem(item) }
-                            } else null,
-                        )
+                            FileGridCard(
+                                name = item.name,
+                                isDirectory = item.isDirectory,
+                                subtitle = fileItemSubtitle(
+                                    isDirectory = item.isDirectory,
+                                    fileSize = item.fileSize,
+                                    subfolderCount = item.subfolderCount,
+                                    fileCount = item.fileCount,
+                                    mediaCount = item.mediaCount,
+                                    mediaMode = mediaMode,
+                                    durationMs = item.durationMs,
+                                    playbackPositionMs = item.playbackPositionMs,
+                                    resolution = item.resolution,
+                                ),
+                                thumbnailContent = item.gridThumbnail(),
+                                mimeType = item.mimeType,
+                                durationMs = item.durationMs,
+                                playbackPositionMs = item.playbackPositionMs,
+                                isNew = !item.isDirectory && item.dateAdded > 0L &&
+                                    (System.currentTimeMillis() / 1000L - item.dateAdded < 3600L),
+                                onClick = onItemClicked,
+                                selectionMode = selectionMode,
+                                selected = item.path in selectedKeys,
+                                onLongClick = if (onLongPressItem != null) {
+                                    { onLongPressItem(item) }
+                                } else null,
+                                isFavorite = quickAccessPaths.contains(item.path),
+                                onFavoriteClick = if (item.isDirectory && onToggleFavorite != null) {
+                                    { onToggleFavorite(item) }
+                                } else null,
+                                onPlayAllClick = if (onPlayAllFolder != null && (item.isDirectory || isArchiveExtension(item.name))) {
+                                    { onPlayAllFolder(item) }
+                                } else null,
+                                onPlayAsAudioClick = if (onPlayAsAudio != null && !item.isDirectory &&
+                                    (isVideoMedia(item.name, item.mimeType) || item.durationMs > 0)
+                                ) {
+                                    { onPlayAsAudio(item) }
+                                } else null,
+                                onCutClick = if (onCutItem != null) {
+                                    { onCutItem(item) }
+                                } else null,
+                                onCopyClick = if (onCopyItem != null) {
+                                    { onCopyItem(item) }
+                                } else null,
+                                onDeleteClick = if (onDeleteItem != null) {
+                                    { onDeleteItem(item) }
+                                } else null,
+                                onPropertiesClick = { propertiesItem = item },
+                            )
+                        }
+                    }
+                } else {
+                    val actualListState = listState ?: rememberLazyListState()
+                    LazyColumn(
+                        state = actualListState,
+                        modifier = Modifier.fillMaxSize().verticalScrollbar(actualListState, hitAreaWidth = DENSE_HIT_AREA_WIDTH),
+                        contentPadding = contentPadding,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        items(displayItems, key = { it.id }) { item ->
+                            val onItemClicked = remember(item, onItemClick, selectionMode, onToggleSelect) {
+                                if (selectionMode && onToggleSelect != null) {
+                                    { onToggleSelect(item) }
+                                } else {
+                                    { onItemClick(item) }
+                                }
+                            }
+                            val thumbnail: @Composable (() -> Unit)? = if (mediaMode && !item.isDirectory) {
+                                remember(item.playbackUri, item.path, item.dateModified, item.name) {
+                                    @Composable {
+                                        AsyncImage(
+                                            model = VideoFrame(item.playbackUri ?: item.path, item.dateModified),
+                                            contentDescription = item.name,
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                    }
+                                }
+                            } else null
+
+                            FileItemCard(
+                                name = item.name,
+                                isDirectory = item.isDirectory,
+                                fileSize = item.fileSize,
+                                childCount = item.childCount,
+                                subfolderCount = item.subfolderCount,
+                                fileCount = item.fileCount,
+                                mediaCount = item.mediaCount,
+                                mediaMode = mediaMode,
+                                thumbnailWidth = thumbnailSize.rowThumbnailWidth,
+                                mimeType = item.mimeType,
+                                onClick = onItemClicked,
+                                marqueeTitle = true,
+                                durationMs = item.durationMs,
+                                playbackPositionMs = item.playbackPositionMs,
+                                leadingThumbnail = thumbnail,
+                                resolution = if (mediaMode) item.resolution else null,
+                                isNew = !item.isDirectory && item.dateAdded > 0L && (System.currentTimeMillis() / 1000L - item.dateAdded < 3600L),
+                                onPropertiesClick = { propertiesItem = item },
+                                onPlayAllClick = if (onPlayAllFolder != null && (item.isDirectory || isArchiveExtension(item.name))) {
+                                    { onPlayAllFolder(item) }
+                                } else null,
+                                onPlayAsAudioClick = if (onPlayAsAudio != null && !item.isDirectory &&
+                                    (isVideoMedia(item.name, item.mimeType) || item.durationMs > 0)
+                                ) {
+                                    { onPlayAsAudio(item) }
+                                } else null,
+                                onCutClick = if (onCutItem != null) {
+                                    { onCutItem(item) }
+                                } else null,
+                                onCopyClick = if (onCopyItem != null) {
+                                    { onCopyItem(item) }
+                                } else null,
+                                onDeleteClick = if (onDeleteItem != null) {
+                                    { onDeleteItem(item) }
+                                } else null,
+                                isFavorite = quickAccessPaths.contains(item.path),
+                                onFavoriteClick = if (item.isDirectory && onToggleFavorite != null) {
+                                    { onToggleFavorite(item) }
+                                } else null,
+                                selectionMode = selectionMode,
+                                selected = item.path in selectedKeys,
+                                onLongClick = if (onLongPressItem != null) {
+                                    { onLongPressItem(item) }
+                                } else null,
+                            )
+                        }
                     }
                 }
             }
         }
     }
 }
+
+/** Grid tile preview: video frame when available, otherwise a media-kind placeholder. */
+@Composable
+private fun FileItemData.gridThumbnail(): @Composable () -> Unit =
+    remember(path, playbackUri, dateModified, name, mimeType, isDirectory) {
+        @Composable {
+            when {
+                !isDirectory && isVideoMedia(name, mimeType) -> SubcomposeAsyncImage(
+                    model = VideoFrame(playbackUri ?: path, dateModified),
+                    contentDescription = name,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    error = { ThumbnailPlaceholder(mediaType = MediaType.VIDEO) },
+                    loading = { ThumbnailPlaceholder(mediaType = MediaType.VIDEO) },
+                )
+                isDirectory -> ThumbnailPlaceholder(mediaType = MediaType.FOLDER)
+                isAudioMedia(name, mimeType) -> ThumbnailPlaceholder(mediaType = MediaType.AUDIO)
+                else -> ThumbnailPlaceholder(mediaType = MediaType.FILE)
+            }
+        }
+    }
 
 @Composable
 private fun buildFileProperties(item: FileItemData): List<Pair<String, String>> {

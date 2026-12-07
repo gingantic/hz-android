@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.key
@@ -11,9 +12,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
+import com.rhnxdev.hzplayer.core.components.BrowseScrollState
 import com.rhnxdev.hzplayer.core.components.DirectoryBrowsePane
 import com.rhnxdev.hzplayer.core.components.DirectoryHeader
 import com.rhnxdev.hzplayer.core.components.FileItemData
+import com.rhnxdev.hzplayer.core.components.asBrowseScrollState
 import com.rhnxdev.hzplayer.core.util.ArchiveBrowsePath
 import com.rhnxdev.hzplayer.core.util.isArchiveExtension
 import com.rhnxdev.hzplayer.core.util.isAudioMedia
@@ -23,6 +26,7 @@ import com.rhnxdev.hzplayer.core.util.isVideoMedia
 import com.rhnxdev.hzplayer.domain.model.FileMediaTypeFilter
 import com.rhnxdev.hzplayer.domain.model.FolderItem
 import com.rhnxdev.hzplayer.domain.model.ThumbnailSize
+import com.rhnxdev.hzplayer.domain.model.ViewMode
 import com.rhnxdev.hzplayer.presentation.browse.DirectoryLayer
 import com.rhnxdev.hzplayer.presentation.browse.SavedScrollPosition
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -49,6 +53,7 @@ fun DirectoryStackContent(
     fullScreenOverlay: Boolean = false,
     mediaTypeFilter: FileMediaTypeFilter = FileMediaTypeFilter.ALL,
     thumbnailSize: ThumbnailSize = ThumbnailSize.MEDIUM,
+    viewMode: ViewMode = ViewMode.GRID,
     onFileClicked: (FolderItem) -> Unit = {},
     onPlayAsAudio: (FolderItem) -> Unit = {},
     onPlayAllFolder: ((FolderItem) -> Unit)? = null,
@@ -75,6 +80,7 @@ fun DirectoryStackContent(
                 mediaMode = mediaMode,
                 mediaTypeFilter = mediaTypeFilter,
                 thumbnailSize = thumbnailSize,
+                viewMode = viewMode,
                 quickAccessPaths = quickAccessPaths,
                 onFolderClicked = onFolderClicked,
                 onBreadcrumbClicked = onBreadcrumbClicked,
@@ -112,6 +118,7 @@ private fun DirectoryLayerView(
     mediaMode: Boolean,
     mediaTypeFilter: FileMediaTypeFilter,
     thumbnailSize: ThumbnailSize,
+    viewMode: ViewMode,
     quickAccessPaths: Set<String>,
     onFolderClicked: (FolderItem) -> Unit,
     onBreadcrumbClicked: (String) -> Unit,
@@ -148,55 +155,63 @@ private fun DirectoryLayerView(
             firstVisibleItemScrollOffset = initialOffset,
         )
     }
+    val gridState = remember<LazyGridState>(layer.path) {
+        LazyGridState(
+            firstVisibleItemIndex = initialIndex,
+            firstVisibleItemScrollOffset = initialOffset,
+        )
+    }
+    // One set of effects drives whichever layout is active. The saved index is an item
+    // index in both, so switching layout keeps roughly the same item at the top.
+    val scroll = remember(viewMode, listState, gridState) {
+        if (viewMode == ViewMode.GRID) gridState.asBrowseScrollState() else listState.asBrowseScrollState()
+    }
 
-    LaunchedEffect(currentOrientation, layer.path) {
+    LaunchedEffect(currentOrientation, layer.path, scroll) {
         val s = getScrollState(layer.path, currentOrientation)
-        val total = listState.layoutInfo.totalItemsCount
-        if (s.isAtEnd && total > 0) {
-            listState.scrollToItem(total - 1, 0)
+        if (s.isAtEnd && scroll.totalItemsCount > 0) {
+            scroll.scrollToItem(scroll.totalItemsCount - 1, 0)
         } else {
-            listState.scrollToItem(s.index, s.offset)
+            scroll.scrollToItem(s.index, s.offset)
         }
     }
 
-    LaunchedEffect(listState, layer.path) {
-        snapshotFlow { listState.isScrollInProgress }
+    LaunchedEffect(scroll, layer.path) {
+        snapshotFlow { scroll.isScrollInProgress }
             .distinctUntilChanged()
             .drop(1)
             .filter { !it }
             .collect {
-                val info = listState.layoutInfo
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val isAtEnd = info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 1
+                val isAtEnd = scroll.totalItemsCount > 0 &&
+                    scroll.lastVisibleItemIndex >= scroll.totalItemsCount - 1
                 saveScrollState(
                     layer.path,
-                    listState.firstVisibleItemIndex,
-                    listState.firstVisibleItemScrollOffset,
+                    scroll.firstVisibleItemIndex,
+                    scroll.firstVisibleItemScrollOffset,
                     currentOrientation,
                     isAtEnd,
                 )
             }
     }
 
-    LaunchedEffect(listState, layer.path) {
-        snapshotFlow { listState.canScrollBackward && !listState.canScrollForward }
+    LaunchedEffect(scroll, layer.path) {
+        snapshotFlow { scroll.canScrollBackward && !scroll.canScrollForward }
             .collect { onListAtEndChanged(it) }
     }
 
     // Report scroll start and stop so the Play All FAB can hide while the list moves.
-    LaunchedEffect(listState, layer.path) {
-        snapshotFlow { listState.isScrollInProgress }
+    LaunchedEffect(scroll, layer.path) {
+        snapshotFlow { scroll.isScrollInProgress }
             .collect { onScrollingChanged(it) }
     }
 
-    LaunchedEffect(fullScreenOverlay) {
+    LaunchedEffect(fullScreenOverlay, scroll) {
         if (!fullScreenOverlay && isTopLayer) {
             val s = getScrollState(layer.path, currentOrientation)
-            val total = listState.layoutInfo.totalItemsCount
-            if (s.isAtEnd && total > 0) {
-                listState.scrollToItem(total - 1, 0)
+            if (s.isAtEnd && scroll.totalItemsCount > 0) {
+                scroll.scrollToItem(scroll.totalItemsCount - 1, 0)
             } else {
-                listState.scrollToItem(s.index, s.offset)
+                scroll.scrollToItem(s.index, s.offset)
             }
         }
     }
@@ -236,14 +251,14 @@ private fun DirectoryLayerView(
             isSearchActive = isSearchActive,
             mediaMode = mediaMode,
             thumbnailSize = thumbnailSize,
+            viewMode = viewMode,
             onItemClick = { data ->
-                val info = listState.layoutInfo
-                val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val isAtEnd = info.totalItemsCount > 0 && lastVisible >= info.totalItemsCount - 1
+                val isAtEnd = scroll.totalItemsCount > 0 &&
+                    scroll.lastVisibleItemIndex >= scroll.totalItemsCount - 1
                 saveScrollState(
                     layer.path,
-                    listState.firstVisibleItemIndex,
-                    listState.firstVisibleItemScrollOffset,
+                    scroll.firstVisibleItemIndex,
+                    scroll.firstVisibleItemScrollOffset,
                     currentOrientation,
                     isAtEnd,
                 )
@@ -295,6 +310,7 @@ private fun DirectoryLayerView(
             onRefresh = onRefresh,
             onRetry = onRetry,
             listState = listState,
+            gridState = gridState,
         )
     }
 }

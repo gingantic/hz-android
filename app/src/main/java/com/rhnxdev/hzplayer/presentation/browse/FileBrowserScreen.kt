@@ -143,6 +143,7 @@ fun FileBrowserScreen(
                     onSortChanged = viewModel::onSortChanged,
                     onMediaTypeFilterChanged = viewModel::onMediaTypeFilterChanged,
                     onThumbnailSizeChanged = viewModel::onThumbnailSizeChanged,
+                    onViewModeChanged = viewModel::onViewModeChanged,
                     onRefresh = viewModel::onRefresh,
                     onCreateFolder = viewModel::onCreateFolder,
                 )
@@ -173,6 +174,7 @@ fun FileBrowserScreen(
                         mediaMode = uiState.isMediaMode,
                         mediaTypeFilter = uiState.mediaTypeFilter,
                         thumbnailSize = uiState.thumbnailSize,
+                        viewMode = uiState.viewMode,
                         quickAccessPaths = uiState.quickAccessPaths,
                         onFolderClicked = viewModel::onFolderClicked,
                         onBreadcrumbClicked = viewModel::onBreadcrumbClicked,

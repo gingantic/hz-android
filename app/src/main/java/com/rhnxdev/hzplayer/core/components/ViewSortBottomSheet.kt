@@ -174,6 +174,9 @@ fun ViewSortBottomSheet(
 
             // 0. GRID / LIST SEGMENTED CONTROL (if supported)
             if (viewMode != null && onViewModeChanged != null) {
+                SectionLabel(text = stringResource(R.string.view_mode_title).uppercase())
+                Spacer(modifier = Modifier.height(6.dp))
+
                 MinimalSegmentedControl(
                     items = listOf(
                         SegmentItem(
@@ -197,11 +200,14 @@ fun ViewSortBottomSheet(
 
             // 1. VIEW MODE SEGMENTED CONTROL (if supported)
             if (isMediaMode != null && onToggleMediaMode != null) {
+                SectionLabel(text = stringResource(R.string.view_mode_content_title).uppercase())
+                Spacer(modifier = Modifier.height(6.dp))
+
                 MinimalSegmentedControl(
                     items = listOf(
                         SegmentItem(
                             icon = Icons.AutoMirrored.Filled.ViewList,
-                            label = stringResource(R.string.view_mode_list),
+                            label = stringResource(R.string.view_mode_all),
                             isSelected = !isMediaMode,
                             onClick = { if (isMediaMode) onToggleMediaMode() },
                         ),

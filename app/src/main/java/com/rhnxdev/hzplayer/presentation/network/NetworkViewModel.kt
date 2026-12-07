@@ -110,6 +110,11 @@ class NetworkViewModel @Inject constructor(
             }
         }
         viewModelScope.launch {
+            userPreferencesRepository.getViewMode(sortKey).collect { mode ->
+                _uiState.update { it.copy(browseViewMode = mode) }
+            }
+        }
+        viewModelScope.launch {
             userPreferencesRepository.archivePasswords.collect { passwords ->
                 archivePasswords.putAll(passwords)
             }
@@ -774,6 +779,11 @@ class NetworkViewModel @Inject constructor(
     fun onThumbnailSizeChanged(size: ThumbnailSize) {
         _uiState.update { it.copy(thumbnailSize = size) }
         viewModelScope.launch { userPreferencesRepository.setThumbnailSize(sortKey, size) }
+    }
+
+    fun onBrowseViewModeChanged(mode: ViewMode) {
+        _uiState.update { it.copy(browseViewMode = mode) }
+        viewModelScope.launch { userPreferencesRepository.setViewMode(sortKey, mode) }
     }
 
     fun onToggleHomeView() {
