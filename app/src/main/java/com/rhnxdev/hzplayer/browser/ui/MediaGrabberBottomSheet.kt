@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,10 +72,13 @@ import androidx.compose.ui.unit.sp
 import com.rhnxdev.hzplayer.R
 import com.rhnxdev.hzplayer.browser.media.DetectedMediaItem
 import com.rhnxdev.hzplayer.browser.media.MediaDownloader
+import com.rhnxdev.hzplayer.browser.media.MediaSort
 import com.rhnxdev.hzplayer.browser.media.MediaType
+import com.rhnxdev.hzplayer.browser.media.MinMediaSize
 import com.rhnxdev.hzplayer.core.util.EXTRA_FROM_BROWSER
 import com.rhnxdev.hzplayer.core.util.EXTRA_MEDIA_TITLE
 import com.rhnxdev.hzplayer.core.util.EXTRA_PAGE_URL
+import com.rhnxdev.hzplayer.core.util.formatFileSize
 import com.rhnxdev.hzplayer.core.util.putHttpHeaders
 import com.rhnxdev.hzplayer.core.util.withLiveCookies
 
@@ -90,6 +95,25 @@ private val MediaFilter.labelRes: Int
         MediaFilter.STREAMS -> R.string.browser_filter_streams
     }
 
+@get:StringRes
+private val MinMediaSize.labelRes: Int
+    get() = when (this) {
+        MinMediaSize.ANY -> R.string.browser_filter_size_any
+        MinMediaSize.MB_1 -> R.string.browser_filter_size_1mb
+        MinMediaSize.MB_10 -> R.string.browser_filter_size_10mb
+        MinMediaSize.MB_100 -> R.string.browser_filter_size_100mb
+    }
+
+@get:StringRes
+private val MediaSort.labelRes: Int
+    get() = when (this) {
+        MediaSort.DEFAULT -> R.string.browser_sort_default
+        MediaSort.NEWEST -> R.string.browser_sort_newest
+        MediaSort.LARGEST -> R.string.browser_sort_largest
+        MediaSort.SMALLEST -> R.string.browser_sort_smallest
+        MediaSort.NAME -> R.string.browser_sort_name
+    }
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MediaGrabberBottomSheet(
@@ -103,12 +127,16 @@ fun MediaGrabberBottomSheet(
     val context = LocalContext.current
 
     var selectedFilter by remember { mutableStateOf(MediaFilter.ALL) }
+    var minSize by remember { mutableStateOf(MinMediaSize.ANY) }
     var searchQuery by remember { mutableStateOf("") }
+    var sortOrder by remember { mutableStateOf(MediaSort.DEFAULT) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
 
     // Resolved up front so the search matches exactly what the badges show.
     val qualityLabels = mediaItems.associate { it.id to displayQuality(it) }
 
-    val filteredItems = remember(mediaItems, selectedFilter, searchQuery, qualityLabels) {
+    val filteredItems = remember(mediaItems, selectedFilter, minSize, searchQuery, sortOrder, qualityLabels) {
         mediaItems.filter { item ->
             val matchesFilter = when (selectedFilter) {
                 MediaFilter.ALL -> true
@@ -121,12 +149,8 @@ fun MediaGrabberBottomSheet(
                     item.extension.contains(searchQuery, ignoreCase = true) ||
                     qualityLabels[item.id]?.contains(searchQuery, ignoreCase = true) == true
 
-            matchesFilter && matchesSearch
-        }.sortedWith(
-            compareByDescending<DetectedMediaItem> { it.isMasterStream }
-                .thenByDescending { it.subQualities.size }
-                .thenByDescending { it.timestamp }
-        )
+            matchesFilter && matchesSearch && minSize.accepts(item)
+        }.let(sortOrder::sort)
     }
 
     ModalBottomSheet(
@@ -189,20 +213,58 @@ fun MediaGrabberBottomSheet(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (mediaItems.isNotEmpty()) {
-                        TextButton(
-                            onClick = onClearAll,
-                            modifier = Modifier.height(32.dp)
-                        ) {
-                            Text(stringResource(R.string.clear), fontSize = 12.sp)
+                        if (selectionMode) {
+                            val allSelected = filteredItems.isNotEmpty() &&
+                                filteredItems.all { it.id in selectedIds }
+                            TextButton(
+                                onClick = {
+                                    selectedIds = if (allSelected) {
+                                        selectedIds - filteredItems.map { it.id }.toSet()
+                                    } else {
+                                        selectedIds + filteredItems.map { it.id }
+                                    }
+                                },
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text(
+                                    stringResource(
+                                        if (allSelected) R.string.browser_select_none
+                                        else R.string.browser_select_all
+                                    ),
+                                    fontSize = 12.sp,
+                                )
+                            }
+                        } else {
+                            TextButton(
+                                onClick = { selectionMode = true },
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text(stringResource(R.string.browser_select), fontSize = 12.sp)
+                            }
+                            TextButton(
+                                onClick = onClearAll,
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Text(stringResource(R.string.clear), fontSize = 12.sp)
+                            }
                         }
                     }
                     IconButton(
-                        onClick = onDismissRequest,
+                        onClick = {
+                            if (selectionMode) {
+                                selectionMode = false
+                                selectedIds = emptySet()
+                            } else {
+                                onDismissRequest()
+                            }
+                        },
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Clear,
-                            contentDescription = stringResource(R.string.close),
+                            contentDescription = stringResource(
+                                if (selectionMode) R.string.selection_exit_cd else R.string.close
+                            ),
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -238,6 +300,86 @@ fun MediaGrabberBottomSheet(
                         ),
                         modifier = Modifier.height(30.dp)
                     )
+                }
+
+                var showSizeMenu by remember { mutableStateOf(false) }
+                Box {
+                    FilterChip(
+                        selected = minSize != MinMediaSize.ANY,
+                        onClick = { showSizeMenu = true },
+                        label = {
+                            Text(
+                                stringResource(R.string.browser_filter_min_size, stringResource(minSize.labelRes)),
+                                fontSize = 12.sp,
+                            )
+                        },
+                        trailingIcon = {
+                            Icon(Icons.Default.ArrowDropDown, null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            selectedTrailingIconColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.height(30.dp)
+                    )
+                    DropdownMenu(
+                        expanded = showSizeMenu,
+                        onDismissRequest = { showSizeMenu = false }
+                    ) {
+                        MinMediaSize.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(stringResource(option.labelRes), fontSize = 12.sp) },
+                                leadingIcon = if (option == minSize) {
+                                    { Icon(Icons.Default.Check, null, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = {
+                                    minSize = option
+                                    showSizeMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                var showSortMenu by remember { mutableStateOf(false) }
+                Box {
+                    FilterChip(
+                        selected = sortOrder != MediaSort.DEFAULT,
+                        onClick = { showSortMenu = true },
+                        label = {
+                            Text(
+                                stringResource(R.string.browser_sort_label, stringResource(sortOrder.labelRes)),
+                                fontSize = 12.sp,
+                            )
+                        },
+                        trailingIcon = {
+                            Icon(Icons.Default.ArrowDropDown, null, modifier = Modifier.size(16.dp))
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primary,
+                            selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
+                            selectedTrailingIconColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.height(30.dp)
+                    )
+                    DropdownMenu(
+                        expanded = showSortMenu,
+                        onDismissRequest = { showSortMenu = false }
+                    ) {
+                        MediaSort.entries.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(stringResource(option.labelRes), fontSize = 12.sp) },
+                                leadingIcon = if (option == sortOrder) {
+                                    { Icon(Icons.Default.Check, null, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = {
+                                    sortOrder = option
+                                    showSortMenu = false
+                                }
+                            )
+                        }
+                    }
                 }
             }
 
@@ -293,12 +435,72 @@ fun MediaGrabberBottomSheet(
                     items(filteredItems, key = { it.id }) { item ->
                         MinimalistMediaItemCard(
                             item = item,
+                            selectionMode = selectionMode,
+                            selected = item.id in selectedIds,
+                            onToggleSelection = {
+                                selectedIds = if (item.id in selectedIds) {
+                                    selectedIds - item.id
+                                } else {
+                                    selectedIds + item.id
+                                }
+                            },
                             onPlayInHzPlayer = { launchNativePlayer(context, item) },
                             onDownload = { MediaDownloader.downloadMedia(context, item) },
                             onCopyUrl = { label -> copyToClipboard(context, label, item.displayUrl) },
                             onCopyCurl = { label -> copyToClipboard(context, label, buildCurlCommand(item)) },
                             onShare = { shareMediaUrl(context, item) },
                             onQualitySelected = { qualityUrl -> onQualitySelected(item.id, qualityUrl) }
+                        )
+                    }
+                }
+            }
+
+            if (selectionMode && filteredItems.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                val selectedItems = mediaItems.filter { it.id in selectedIds }
+                val knownBytes = selectedItems.sumOf { it.contentLength.coerceAtLeast(0L) }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (knownBytes > 0) {
+                            stringResource(
+                                R.string.browser_selected_summary,
+                                selectedItems.size,
+                                formatFileSize(knownBytes),
+                            )
+                        } else {
+                            stringResource(R.string.selection_count, selectedItems.size)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            if (selectedItems.isNotEmpty()) {
+                                // One summary toast instead of one per file.
+                                selectedItems.forEach { MediaDownloader.downloadMedia(context, it, notifyStarted = false) }
+                                Toast.makeText(
+                                    context,
+                                    context.getString(R.string.browser_batch_started, selectedItems.size),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
+                        enabled = selectedItems.isNotEmpty(),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            stringResource(R.string.browser_download_selected, selectedItems.size),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
                         )
                     }
                 }
@@ -312,6 +514,9 @@ fun MediaGrabberBottomSheet(
 @Composable
 private fun MinimalistMediaItemCard(
     item: DetectedMediaItem,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onToggleSelection: () -> Unit,
     onPlayInHzPlayer: () -> Unit,
     onDownload: () -> Unit,
     /** @param label resolved clip label, passed back so the caller needn't resolve it. */
@@ -331,7 +536,10 @@ private fun MinimalistMediaItemCard(
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = selectionMode) { onToggleSelection() }
     ) {
         Column(modifier = Modifier.padding(10.dp)) {
             // Row 1: Format badge + Title + Size
@@ -345,6 +553,15 @@ private fun MinimalistMediaItemCard(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
+                    if (selectionMode) {
+                        Checkbox(
+                            checked = selected,
+                            onCheckedChange = { onToggleSelection() },
+                            modifier = Modifier.size(32.dp),
+                        )
+                        Spacer(modifier = Modifier.width(2.dp))
+                    }
+
                     Surface(
                         color = if (item.isMasterStream) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
                         shape = RoundedCornerShape(6.dp)

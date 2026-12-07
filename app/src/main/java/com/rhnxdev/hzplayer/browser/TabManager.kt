@@ -622,7 +622,8 @@ class TabManager(
                     effectiveName?.substringAfterLast('.', "")?.lowercase(java.util.Locale.ROOT).orEmpty()
                 },
                 title = if (item.title.isBlank() || item.title == "Media Stream") {
-                    effectiveName ?: item.title
+                    effectiveName?.let(MediaSnifferEngine::fileBaseName)?.takeIf { it.isNotBlank() }
+                        ?: item.title
                 } else {
                     item.title
                 },

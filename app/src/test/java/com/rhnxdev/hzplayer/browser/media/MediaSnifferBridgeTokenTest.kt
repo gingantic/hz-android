@@ -14,11 +14,13 @@ class MediaSnifferBridgeTokenTest {
 
     private fun bridge(
         onMediaDetected: (String, String, String, Map<String, String>) -> Unit = { _, _, _, _ -> },
+        onMediaMetadata: (String, Long, String) -> Unit = { _, _, _ -> },
         onPlaybackStateChanged: (Boolean) -> Unit = {},
         onPipRequested: () -> Unit = {},
     ) = MediaSnifferBridge(
         tokenValidator = { it == token },
         onMediaDetected = onMediaDetected,
+        onMediaMetadata = onMediaMetadata,
         onPlaybackStateChanged = onPlaybackStateChanged,
         onPipRequested = onPipRequested,
     )
@@ -83,5 +85,27 @@ class MediaSnifferBridgeTokenTest {
 
         assertEquals(true, playing)
         assertEquals(1, pip)
+    }
+
+    @Test
+    fun metadataOnlyWithoutToken_isDropped() {
+        var calls = 0
+        val b = bridge(onMediaMetadata = { _, _, _ -> calls++ })
+
+        b.onMediaMetadataOnly("wrong-token", "https://cdn.example.com/v.mp4", 1024, "v.mp4")
+
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun metadataOnlyWithToken_isDelivered() {
+        var length = 0L
+        var name = ""
+        val b = bridge(onMediaMetadata = { _, l, n -> length = l; name = n })
+
+        b.onMediaMetadataOnly(token, "https://cdn.example.com/v.mp4", 1024, "v.mp4")
+
+        assertEquals(1024L, length)
+        assertEquals("v.mp4", name)
     }
 }

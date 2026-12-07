@@ -43,13 +43,15 @@ internal object HlsDownloader {
 
     private const val SUBDIR = "HzPlayer"
 
-    fun start(context: Context, item: DetectedMediaItem) {
+    fun start(context: Context, item: DetectedMediaItem, notifyStarted: Boolean = true) {
         if (!inFlight.add(item.id)) return
-        Toast.makeText(
-            context,
-            context.getString(R.string.browser_download_hls_started, item.title),
-            Toast.LENGTH_SHORT,
-        ).show()
+        if (notifyStarted) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.browser_download_hls_started, item.title),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
 
         scope.launch {
             val result = runCatching { download(context.applicationContext, item) }

@@ -72,6 +72,18 @@ class MediaSnifferBridge(
         onBlobMedia(blobUrl, size, mimeType)
     }
 
+    /**
+     * Metadata for a URL that is already on the list. Lets the page report a
+     * response's size/filename even when it never reads the body, without
+     * creating a row for every non-media request.
+     */
+    @JavascriptInterface
+    fun onMediaMetadataOnly(token: String, url: String, contentLength: Long, fileName: String) {
+        if (!tokenValidator(token) || url.isBlank()) return
+        if (contentLength <= 0 && fileName.isBlank()) return
+        onMediaMetadata(url, contentLength, fileName)
+    }
+
     private fun parseHeadersJson(json: String): Map<String, String> {
         if (json.isBlank()) return emptyMap()
         val result = mutableMapOf<String, String>()
@@ -108,6 +120,7 @@ class MediaSnifferBridge(
                     // time. The bridge rejects calls without it, so frames that
                     // never received this script can't drive the sniffer.
                     var SNIFFER_TOKEN = __HZ_SNIFFER_TOKEN__;
+                    var objectToString = Object.prototype.toString;
 
                     // Resolved per call: the interface is added before the page
                     // loads, but a script injected into a restored document must
@@ -125,17 +138,22 @@ class MediaSnifferBridge(
                         } catch(e) {}
                     }
 
-                    function notifyMedia(rawUrl, mimeType, headersObj, contentLength, fileName) {
-                        if (!rawUrl || typeof rawUrl !== 'string') return;
-                        if (rawUrl.startsWith('data:')) return;
+                    function resolveUrl(rawUrl) {
+                        if (!rawUrl || typeof rawUrl !== 'string') return '';
+                        if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return '';
                         try {
-                            var resolvedUrl = rawUrl;
                             if (!rawUrl.startsWith('http://') && !rawUrl.startsWith('https://') && !rawUrl.startsWith('//')) {
-                                resolvedUrl = new URL(rawUrl, window.location.href).href;
-                            } else if (rawUrl.startsWith('//')) {
-                                resolvedUrl = window.location.protocol + rawUrl;
+                                return new URL(rawUrl, window.location.href).href;
                             }
-                            if (resolvedUrl.startsWith('blob:')) return;
+                            if (rawUrl.startsWith('//')) return window.location.protocol + rawUrl;
+                        } catch(e) {}
+                        return rawUrl;
+                    }
+
+                    function notifyMedia(rawUrl, mimeType, headersObj, contentLength, fileName) {
+                        var resolvedUrl = resolveUrl(rawUrl);
+                        if (!resolvedUrl) return;
+                        try {
                             var headersJson = headersObj ? JSON.stringify(headersObj) : '';
                             var api = iface();
                             if (api && typeof api.onMediaFoundDetailed === 'function' &&
@@ -149,6 +167,10 @@ class MediaSnifferBridge(
                             }
                         } catch(e) {}
                     }
+
+                    // A direct media file, including the audio formats that are
+                    // otherwise only familiar by extension.
+                    var MEDIA_FILE_REGEX = /\.(m3u8|mpd|mp4|webm|mkv|m4v|mov|flv|avi|3gp|mp3|m4a|aac|flac|ogg|wav|opus)([?#]|$)/i;
 
                     function isMediaCandidateUrl(url) {
                         if (!url || typeof url !== 'string') return false;
@@ -168,15 +190,25 @@ class MediaSnifferBridge(
                         if (lower.indexOf('.js') !== -1 && !isDisguisedHls) return false;
 
                         return isDisguisedHls ||
-                               lower.indexOf('.m3u8') !== -1 ||
-                               lower.indexOf('.mpd') !== -1 ||
-                               lower.indexOf('.mp4') !== -1 ||
-                               lower.indexOf('.webm') !== -1 ||
-                               lower.indexOf('.mkv') !== -1 ||
+                               MEDIA_FILE_REGEX.test(lower) ||
                                lower.indexOf('/hls/') !== -1 ||
                                lower.indexOf('/dash/') !== -1 ||
                                lower.indexOf('videoplayback') !== -1 ||
                                (lower.indexOf('format=') !== -1 && (lower.indexOf('m3u8') !== -1 || lower.indexOf('mp4') !== -1));
+                    }
+
+                    // The scan loop re-reads the same DOM on every mutation; one
+                    // bridge call per URL per document is enough.
+                    var domReported = {};
+                    var domReportedCount = 0;
+                    function notifyDomMedia(rawUrl, mimeType, requireCandidate) {
+                        var resolved = resolveUrl(rawUrl);
+                        if (!resolved || domReported[resolved]) return;
+                        if (requireCandidate && !isMediaCandidateUrl(resolved)) return;
+                        if (domReportedCount >= 500) { domReported = {}; domReportedCount = 0; }
+                        domReported[resolved] = true;
+                        domReportedCount++;
+                        notifyMedia(resolved, mimeType || '');
                     }
 
                     // Blob/MSE players never expose a URL the downloader can use,
@@ -253,7 +285,7 @@ class MediaSnifferBridge(
                                 var src = el.src || el.currentSrc;
                                 if (!src) continue;
                                 if (src.startsWith('blob:')) { reportBlob(src); continue; }
-                                notifyMedia(src, el.type || '');
+                                notifyDomMedia(src, el.type || '', false);
                             }
                         } catch(e) {}
                     }
@@ -268,7 +300,7 @@ class MediaSnifferBridge(
                                 var iframe = iframes[k];
                                 var iframeSrc = iframe.src;
                                 if (iframeSrc && iframeSrc.indexOf('about:blank') === -1 && isMediaCandidateUrl(iframeSrc)) {
-                                    notifyMedia(iframeSrc, 'text/html');
+                                    notifyDomMedia(iframeSrc, 'text/html', false);
                                 }
                                 try {
                                     if (iframe.contentDocument) scanRoot(iframe.contentDocument);
@@ -285,8 +317,30 @@ class MediaSnifferBridge(
                                 var resources = window.performance.getEntriesByType('resource');
                                 for (var r = 0; r < resources.length; r++) {
                                     var resName = resources[r].name;
-                                    if (resName && isMediaCandidateUrl(resName)) notifyMedia(resName, '');
+                                    if (resName && isMediaCandidateUrl(resName)) notifyDomMedia(resName, '', false);
                                 }
+                            }
+                        } catch(e) {}
+                    }
+
+                    // Direct links and social-player metadata: files that never
+                    // play inside <video> (download links, og:video embeds) would
+                    // otherwise stay invisible. Anchors must end in a media
+                    // extension — "master"/"playlist" words appear in nav links.
+                    var LINK_SCAN_SELECTOR = 'a[href], link[rel~="preload"][href], meta[property="og:video"],' +
+                        ' meta[property="og:video:url"], meta[property="og:video:secure_url"],' +
+                        ' meta[property="og:audio"], meta[name="twitter:player:stream"]';
+
+                    function scanDocumentLinks() {
+                        try {
+                            var nodes = document.querySelectorAll(LINK_SCAN_SELECTOR);
+                            var limit = Math.min(nodes.length, 500);
+                            for (var i = 0; i < limit; i++) {
+                                var el = nodes[i];
+                                var raw = el.tagName === 'META' ? el.content : el.href;
+                                if (!raw) continue;
+                                if (el.tagName === 'A' && !MEDIA_FILE_REGEX.test(raw)) continue;
+                                notifyDomMedia(raw, el.type || '', true);
                             }
                         } catch(e) {}
                     }
@@ -295,15 +349,15 @@ class MediaSnifferBridge(
                     try {
                         var origPlay = HTMLMediaElement.prototype.play;
                         HTMLMediaElement.prototype.play = function() {
-                            if (this.src) notifyMedia(this.src, this.type || '');
-                            if (this.currentSrc) notifyMedia(this.currentSrc, this.type || '');
+                            if (this.src) notifyDomMedia(this.src, this.type || '', false);
+                            if (this.currentSrc) notifyDomMedia(this.currentSrc, this.type || '', false);
                             return origPlay.apply(this, arguments);
                         };
 
                         var origLoad = HTMLMediaElement.prototype.load;
                         HTMLMediaElement.prototype.load = function() {
-                            if (this.src) notifyMedia(this.src, this.type || '');
-                            if (this.currentSrc) notifyMedia(this.currentSrc, this.type || '');
+                            if (this.src) notifyDomMedia(this.src, this.type || '', false);
+                            if (this.currentSrc) notifyDomMedia(this.currentSrc, this.type || '', false);
                             return origLoad.apply(this, arguments);
                         };
                     } catch(e) {}
@@ -315,7 +369,7 @@ class MediaSnifferBridge(
                             Object.defineProperty(HTMLMediaElement.prototype, 'src', {
                                 get: mediaSrcProp.get,
                                 set: function(val) {
-                                    if (val) notifyMedia(val, this.type || '');
+                                    if (val) notifyDomMedia(val, this.type || '', false);
                                     return origMediaSrcSet.call(this, val);
                                 },
                                 configurable: true,
@@ -331,7 +385,7 @@ class MediaSnifferBridge(
                             Object.defineProperty(HTMLSourceElement.prototype, 'src', {
                                 get: sourceSrcProp.get,
                                 set: function(val) {
-                                    if (val) notifyMedia(val, this.type || '');
+                                    if (val) notifyDomMedia(val, this.type || '', false);
                                     return origSourceSrcSet.call(this, val);
                                 },
                                 configurable: true,
@@ -350,7 +404,7 @@ class MediaSnifferBridge(
                                 notifyMedia(baseUrl, text.indexOf('<MPD') !== -1 ? 'application/dash+xml' : 'application/x-mpegURL', headersObj);
                             }
 
-                            var streamUrlRegex = /https?:\/\/[^\s"'<>\\]+\.(m3u8|mpd|mp4|webm|mkv)(\?[^\s"'<>]*)?/gi;
+                            var streamUrlRegex = /https?:\/\/[^\s"'<>\\]+\.(m3u8|mpd|mp4|webm|mkv|m4v|mov|flv|mp3|m4a|aac|flac|ogg|wav|opus)(\?[^\s"'<>]*)?/gi;
                             var match;
                             while ((match = streamUrlRegex.exec(text)) !== null) {
                                 if (match[0]) notifyMedia(match[0], '', headersObj);
@@ -358,17 +412,29 @@ class MediaSnifferBridge(
                         } catch(e) {}
                     }
 
-                    function headerLength(headers) {
+                    // `Content-Range: bytes 0-1023/1234567` is the only place a
+                    // ranged response states the whole size; a plain length is the
+                    // fallback.
+                    function totalLength(getHeader) {
                         try {
-                            var value = headers && headers.get ? headers.get('content-length') : null;
-                            var parsed = parseInt(value, 10);
-                            return isNaN(parsed) ? -1 : parsed;
+                            var range = getHeader('content-range') || '';
+                            var total = parseInt(range.substring(range.lastIndexOf('/') + 1), 10);
+                            if (!isNaN(total) && total > 0) return total;
+                            var length = parseInt(getHeader('content-length') || '-1', 10);
+                            return isNaN(length) ? -1 : length;
                         } catch(e) { return -1; }
                     }
 
-                    function headerFileName(headers) {
+                    function headerTotalLength(headers) {
+                        return totalLength(function(name) {
+                            return headers && headers.get ? headers.get(name) : null;
+                        });
+                    }
+
+                    // Shared by fetch and XHR: the filename a Content-Disposition value carries.
+                    function dispositionFileName(value) {
                         try {
-                            var value = (headers && headers.get ? headers.get('content-disposition') : '') || '';
+                            value = value || '';
                             var star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(value);
                             if (star && star[1]) return decodeURIComponent(star[1]);
                             var plain = /filename\s*=\s*"?([^";]+)"?/i.exec(value);
@@ -376,40 +442,163 @@ class MediaSnifferBridge(
                         } catch(e) { return ''; }
                     }
 
-                    // 2. Intercept fetch API for request and response body sniffing
-                    var origFetch = window.fetch;
-                    if (origFetch) {
-                        window.fetch = function() {
-                            var url = arguments[0];
-                            var options = arguments[1] || {};
-                            var reqUrl = (typeof url === 'string') ? url : (url && url.url ? url.url : '');
-                            var reqHeaders = {};
-                            if (options.headers) {
-                                if (typeof options.headers.forEach === 'function') {
-                                    options.headers.forEach(function(v, k) { reqHeaders[k] = v; });
-                                } else if (typeof options.headers === 'object') {
-                                    reqHeaders = options.headers;
+                    function headerFileName(headers) {
+                        try {
+                            return dispositionFileName(headers && headers.get ? headers.get('content-disposition') : '');
+                        } catch(e) { return ''; }
+                    }
+
+                    function isMediaContentType(cType) {
+                        var t = (cType || '').toLowerCase();
+                        return t.indexOf('video') !== -1 || t.indexOf('audio') !== -1 ||
+                               t.indexOf('mpegurl') !== -1 || t.indexOf('dash') !== -1 ||
+                               t.indexOf('ogg') !== -1;
+                    }
+
+                    function isTextContentType(cType) {
+                        var t = (cType || '').toLowerCase();
+                        return t.indexOf('text/') === 0 || t.indexOf('json') !== -1 || t.indexOf('xml') !== -1 ||
+                               t.indexOf('javascript') !== -1 || t.indexOf('mpegurl') !== -1;
+                    }
+
+                    // Pages often read a body as an ArrayBuffer (hls.js does for playlists).
+                    // A manifest served as application/octet-stream is still plain text, so
+                    // peek at the first bytes instead of trusting the content type.
+                    function textFromBuffer(buf, cType) {
+                        try {
+                            if (!buf || typeof TextDecoder !== 'function') return '';
+                            if (!(buf.byteLength > 0) || buf.byteLength > 2000000) return '';
+                            if (!isTextContentType(cType)) {
+                                var head = new TextDecoder().decode(new Uint8Array(buf, 0, Math.min(buf.byteLength, 64)));
+                                if (head.indexOf('#EXTM3U') === -1 && head.indexOf('<MPD') === -1 && head.indexOf('<?xml') === -1) return '';
+                            }
+                            return new TextDecoder().decode(buf);
+                        } catch(e) { return ''; }
+                    }
+
+                    // 2. Intercept fetch API for request and response body sniffing.
+                    //    The response is observed, not cloned: a clone makes the browser read and
+                    //    buffer every body, including ones the page never looks at. Wrapping the
+                    //    body readers scans the bodies the page reads anyway, for free.
+                    var observedResponses = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+                    function wrapBodyReader(response, name, onResult) {
+                        var orig = response[name];
+                        if (typeof orig !== 'function') return;
+                        response[name] = function() {
+                            var result = orig.apply(this, arguments);
+                            try {
+                                // Side branch only: the page still gets the original promise.
+                                result.then(function(value) { try { onResult(value); } catch(e) {} }, function() {});
+                            } catch(e) {}
+                            return result;
+                        };
+                    }
+
+                    function headersToObject(headers) {
+                        var result = {};
+                        if (!headers) return result;
+                        try {
+                            if (typeof headers.forEach === 'function') {
+                                headers.forEach(function(value, key) { result[key] = value; });
+                            } else if (typeof headers.length === 'number') {
+                                for (var i = 0; i < headers.length; i++) {
+                                    if (headers[i]) result[headers[i][0]] = String(headers[i][1]);
+                                }
+                            } else {
+                                for (var key in headers) {
+                                    if (Object.prototype.hasOwnProperty.call(headers, key)) {
+                                        result[key] = String(headers[key]);
+                                    }
                                 }
                             }
+                        } catch(e) {}
+                        return result;
+                    }
+
+                    function observeFetchResponse(response, reqUrl, reqHeaders) {
+                        if (!response || typeof response !== 'object') return;
+                        if (observedResponses) {
+                            if (observedResponses.has(response)) return;
+                            observedResponses.add(response);
+                        }
+                        var baseUrl = response.url || reqUrl;
+                        var cType = (response.headers && response.headers.get && response.headers.get('content-type')) || '';
+                        var length = headerTotalLength(response.headers);
+                        var fileName = headerFileName(response.headers);
+
+                        // After a redirect the row was created under the request URL;
+                        // report the URL that actually answered.
+                        if (baseUrl !== reqUrl && isMediaCandidateUrl(baseUrl)) {
+                            notifyMedia(baseUrl, cType, reqHeaders, length, fileName);
+                            return;
+                        }
+                        if (isMediaContentType(cType)) {
+                            notifyMedia(baseUrl, cType, reqHeaders, length, fileName);
+                            return;
+                        }
+                        // Pages often hand media to the native pipeline without ever
+                        // reading the body; headers alone still upgrade a listed row.
+                        var bodyRead = false;
+                        var metadataReported = false;
+                        function reportMetadata() {
+                            if (metadataReported || !(length > 0 || fileName)) return;
+                            metadataReported = true;
+                            var metadataUrl = resolveUrl(baseUrl);
+                            if (metadataUrl) {
+                                call('onMediaMetadataOnly', SNIFFER_TOKEN, metadataUrl, length, fileName);
+                            }
+                        }
+                        // A body this large is media or a download, never an API reply.
+                        // Its size is still worth reporting; only content scanning is skipped.
+                        if (length > 2000000) {
+                            reportMetadata();
+                            return;
+                        }
+                        function markRead() {
+                            bodyRead = true;
+                            reportMetadata();
+                        }
+                        wrapBodyReader(response, 'text', function(text) {
+                            markRead();
+                            sniffResponseContent(text, baseUrl, reqHeaders);
+                        });
+                        wrapBodyReader(response, 'json', function(value) {
+                            markRead();
+                            sniffResponseContent(JSON.stringify(value), baseUrl, reqHeaders);
+                        });
+                        wrapBodyReader(response, 'arrayBuffer', function(buf) {
+                            markRead();
+                            sniffResponseContent(textFromBuffer(buf, cType), baseUrl, reqHeaders);
+                        });
+                        setTimeout(function() {
+                            if (!bodyRead) reportMetadata();
+                        }, 0);
+
+                        var origClone = response.clone;
+                        if (typeof origClone === 'function') {
+                            response.clone = function() {
+                                var copy = origClone.apply(this, arguments);
+                                try { observeFetchResponse(copy, reqUrl, reqHeaders); } catch(e) {}
+                                return copy;
+                            };
+                        }
+                    }
+
+                    var origFetch = window.fetch;
+                    if (origFetch) {
+                        window.fetch = function(input, init) {
+                            var isRequest = false;
+                            try { isRequest = objectToString.call(input) === '[object Request]'; } catch(e) {}
+                            var reqUrl = isRequest ? input.url : (typeof input === 'string' ? input : (input && input.url ? input.url : ''));
+                            // A Request object carries its own headers; init.headers wins.
+                            var reqHeaders = headersToObject((init && init.headers) || (isRequest ? input.headers : null));
                             if (reqUrl && isMediaCandidateUrl(reqUrl)) {
                                 notifyMedia(reqUrl, '', reqHeaders);
                             }
 
                             return origFetch.apply(this, arguments).then(function(response) {
-                                try {
-                                    if (response && response.clone) {
-                                        var cType = (response.headers && response.headers.get('content-type')) || '';
-                                        var length = headerLength(response.headers);
-                                        var fileName = headerFileName(response.headers);
-                                        if (cType.indexOf('video') !== -1 || cType.indexOf('mpegurl') !== -1 || cType.indexOf('dash') !== -1) {
-                                            notifyMedia(response.url || reqUrl, cType, reqHeaders, length, fileName);
-                                        } else if (length < 0 || length <= 2000000) {
-                                            response.clone().text().then(function(text) {
-                                                sniffResponseContent(text, response.url || reqUrl, reqHeaders);
-                                            }).catch(function(){});
-                                        }
-                                    }
-                                } catch(e) {}
+                                try { observeFetchResponse(response, reqUrl, reqHeaders); } catch(e) {}
                                 return response;
                             });
                         };
@@ -420,6 +609,7 @@ class MediaSnifferBridge(
                     var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
                     XMLHttpRequest.prototype.open = function(method, url) {
                         this.__hzUrl = url;
+                        this.__hzUrlReported = false;
                         this.__hzHeaders = {};
                         return origOpen.apply(this, arguments);
                     };
@@ -429,38 +619,56 @@ class MediaSnifferBridge(
                         return origSetHeader.apply(this, arguments);
                     };
 
+                    // Body text of a finished XHR. responseText throws unless responseType is
+                    // '' or 'text', so every other type is read through `response`.
+                    function xhrBodyText(xhr, cType) {
+                        try {
+                            var type = xhr.responseType || '';
+                            if (type === '' || type === 'text') return xhr.responseText || '';
+                            if (type === 'json') return JSON.stringify(xhr.response) || '';
+                            if (type === 'arraybuffer') return textFromBuffer(xhr.response, cType);
+                        } catch(e) {}
+                        return '';
+                    }
+
+                    function xhrTotalLength(xhr) {
+                        return totalLength(function(name) { return xhr.getResponseHeader(name); });
+                    }
+
+                    function handleXhrLoad(xhr) {
+                        try {
+                            var headersObj = xhr.__hzHeaders || {};
+                            var cType = xhr.getResponseHeader('content-type') || '';
+                            var finalUrl = xhr.responseURL || xhr.__hzUrl;
+                            var length = xhrTotalLength(xhr);
+                            var fileName = dispositionFileName(xhr.getResponseHeader('content-disposition'));
+                            // Metadata must land on the row that exists. That row was
+                            // created under the request URL, which differs after a redirect.
+                            var reportUrl = resolveUrl(xhr.__hzUrlReported ? xhr.__hzUrl : finalUrl);
+                            if (isMediaContentType(cType) || (finalUrl !== xhr.__hzUrl && isMediaCandidateUrl(finalUrl))) {
+                                notifyMedia(reportUrl, cType, headersObj, length, fileName);
+                            } else if (length > 0 || fileName) {
+                                call('onMediaMetadataOnly', SNIFFER_TOKEN, reportUrl, length, fileName);
+                            }
+                            var body = xhrBodyText(xhr, cType);
+                            if (body) sniffResponseContent(body, reportUrl, headersObj);
+                        } catch(e) {}
+                    }
+
                     var origSend = XMLHttpRequest.prototype.send;
                     XMLHttpRequest.prototype.send = function() {
                         var xhr = this;
                         if (typeof xhr.__hzUrl === 'string' && isMediaCandidateUrl(xhr.__hzUrl)) {
+                            xhr.__hzUrlReported = true;
                             notifyMedia(xhr.__hzUrl, '', xhr.__hzHeaders || {});
                         }
-                        try {
-                            var origOnReady = xhr.onreadystatechange;
-                            xhr.onreadystatechange = function() {
-                                if (xhr.readyState === 4) {
-                                    try {
-                                        var cType = xhr.getResponseHeader('content-type') || '';
-                                        var length = parseInt(xhr.getResponseHeader('content-length') || '-1', 10);
-                                        var disposition = xhr.getResponseHeader('content-disposition') || '';
-                                        var fileName = '';
-                                        var star = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(disposition);
-                                        if (star && star[1]) { try { fileName = decodeURIComponent(star[1]); } catch(e) {} }
-                                        else {
-                                            var plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition);
-                                            if (plain && plain[1]) fileName = plain[1];
-                                        }
-                                        if (cType.indexOf('video') !== -1 || cType.indexOf('mpegurl') !== -1 || cType.indexOf('dash') !== -1) {
-                                            notifyMedia(xhr.__hzUrl, cType, xhr.__hzHeaders || {}, length, fileName);
-                                        }
-                                        if (xhr.responseText) {
-                                            sniffResponseContent(xhr.responseText, xhr.__hzUrl, xhr.__hzHeaders || {});
-                                        }
-                                    } catch(e) {}
-                                }
-                                if (origOnReady) return origOnReady.apply(this, arguments);
-                            };
-                        } catch(e) {}
+                        // One listener per XHR object, however often it is reused; it reads the URL
+                        // stored by the latest open(). Wrapping onreadystatechange here chained a
+                        // new wrapper on every send and lost to pages that set their handler later.
+                        if (!xhr.__hzListening) {
+                            xhr.__hzListening = true;
+                            try { xhr.addEventListener('load', function() { handleXhrLoad(xhr); }, false); } catch(e) {}
+                        }
                         return origSend.apply(this, arguments);
                     };
 
@@ -508,6 +716,7 @@ class MediaSnifferBridge(
                     setInterval(function() {
                         cleanupPopunderOverlays();
                         scanMediaElements();
+                        scanDocumentLinks();
                     }, 1500);
 
                     // 6. Video playback state tracking + web PiP API bridge.
@@ -567,6 +776,7 @@ class MediaSnifferBridge(
                     // Initial scan & dynamic mutation observer & media event listeners
                     collectShadowRoots();
                     scanMediaElements();
+                    scanDocumentLinks();
                     cleanupPopunderOverlays();
                     var observer = new MutationObserver(function() {
                         collectShadowRoots();

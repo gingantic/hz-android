@@ -12,10 +12,17 @@ import java.util.Locale
 object MediaSnifferEngine {
     private const val TAG = "MediaSnifferEngine"
 
-    private val IGNORED_DOMAINS = setOf(
-        "google-analytics.com", "googletagmanager.com", "doubleclick.net",
-        "facebook.com", "analytics"
+    /**
+     * Tracker hosts that never serve media. Matched against the host only: a path
+     * or query that merely mentions one (`/videos/analytics-101.mp4`,
+     * `?ref=facebook.com`) is not a tracker request.
+     */
+    private val IGNORED_HOST_SUFFIXES = setOf(
+        "google-analytics.com", "googletagmanager.com", "doubleclick.net", "facebook.com"
     )
+    private const val IGNORED_HOST_KEYWORD = "analytics"
+
+    private val URL_AUTHORITY_REGEX = Regex("""^(?:[a-z][a-z0-9+.-]*:)?//([^/?#]*)""", RegexOption.IGNORE_CASE)
 
     private val STATIC_ASSET_EXTENSIONS = setOf(
         "js", "css", "png", "jpg", "jpeg", "gif", "svg", "ico", "woff", "woff2", "ttf", "eot", "vtt", "srt", "json", "html", "txt"
@@ -92,7 +99,7 @@ object MediaSnifferEngine {
         if (url.isBlank() || url.startsWith("data:") || url.startsWith("blob:")) return false
 
         val lowerUrl = url.lowercase(Locale.ROOT)
-        if (IGNORED_DOMAINS.any { lowerUrl.contains(it) }) return false
+        if (isIgnoredHost(hostOf(lowerUrl))) return false
 
         // Segments of a stream already on the list would flood it with hundreds
         // of rows and a probe each — only the manifest is worth showing. This
@@ -133,6 +140,20 @@ object MediaSnifferEngine {
         }
 
         return false
+    }
+
+    /** Lowercased host of an absolute or protocol-relative [url]; blank when it has none. */
+    private fun hostOf(url: String): String =
+        URL_AUTHORITY_REGEX.find(url)?.groupValues?.get(1).orEmpty()
+            .substringAfterLast('@')
+            .substringBefore(':')
+            .lowercase(Locale.ROOT)
+
+    private fun isIgnoredHost(host: String): Boolean {
+        if (host.isEmpty()) return false
+        if (host.contains(IGNORED_HOST_KEYWORD)) return true
+        // The dot keeps `notfacebook.com` from matching `facebook.com`.
+        return IGNORED_HOST_SUFFIXES.any { host == it || host.endsWith(".$it") }
     }
 
     private val SEGMENT_KEYWORD_REGEX =
@@ -732,7 +753,14 @@ object MediaSnifferEngine {
         }
     }
 
-    private fun deriveTitle(url: String, pageTitle: String, fileName: String = ""): String {
+    /**
+     * Best available name: the server's Content-Disposition filename first (it
+     * names this file, while the page title names the whole page), then the page
+     * title, then the URL's last segment.
+     */
+    internal fun deriveTitle(url: String, pageTitle: String, fileName: String = ""): String {
+        fileBaseName(fileName).takeIf { it.isNotBlank() }?.let { return it }
+
         val cleanPageTitle = pageTitle.trim()
         if (cleanPageTitle.isNotBlank() &&
             !cleanPageTitle.equals("about:blank", ignoreCase = true) &&
@@ -740,12 +768,6 @@ object MediaSnifferEngine {
             !cleanPageTitle.startsWith("https://", ignoreCase = true)
         ) {
             return cleanPageTitle
-        }
-
-        if (fileName.isNotBlank() && fileName.length > 3 &&
-            !fileName.startsWith("index.", true) && !fileName.startsWith("master.", true)
-        ) {
-            return fileName
         }
 
         try {
@@ -759,6 +781,32 @@ object MediaSnifferEngine {
 
         return "Media Stream"
     }
+
+    /**
+     * A server filename reduced to a download-safe base name: directories
+     * stripped and a trailing media extension removed, because the downloaders
+     * append the extension themselves. Blank when the name is generic
+     * (`index.*`, `master.*`) and tells the user nothing.
+     */
+    internal fun fileBaseName(fileName: String): String {
+        val name = fileName.trim().substringAfterLast('/').substringAfterLast('\\')
+        if (name.length <= 3) return ""
+        if (name.startsWith("index.", ignoreCase = true) || name.startsWith("master.", ignoreCase = true)) {
+            return ""
+        }
+        val ext = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        val base = if (DOWNLOAD_NAME_EXTENSIONS.contains(ext)) name.dropLast(ext.length + 1) else name
+        // CDNs often name every asset `video.mp4`/`file.mp4`; the page title says more.
+        return if (base.lowercase(Locale.ROOT) in GENERIC_FILE_BASES) "" else base
+    }
+
+    private val DOWNLOAD_NAME_EXTENSIONS =
+        VIDEO_EXTENSIONS + AUDIO_EXTENSIONS + setOf("m3u8", "mpd", "ts", "m4s", "m4f", "vtt", "srt")
+
+    private val GENERIC_FILE_BASES = setOf(
+        "index", "master", "playlist", "manifest", "chunklist",
+        "video", "audio", "media", "stream", "download", "file", "out",
+    )
 
     fun formatFileSize(bytes: Long): String {
         // Unknown length means a live/chunked stream, not a 0-byte file. Blank

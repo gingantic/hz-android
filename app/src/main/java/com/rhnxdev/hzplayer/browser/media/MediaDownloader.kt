@@ -10,13 +10,13 @@ import java.net.URLDecoder
 
 object MediaDownloader {
 
-    fun downloadMedia(context: Context, item: DetectedMediaItem) {
+    fun downloadMedia(context: Context, item: DetectedMediaItem, notifyStarted: Boolean = true) {
         // DownloadManager can only save the manifest text for an .m3u8, so HLS
         // goes through the segment downloader instead.
         if (item.isStream || item.url.contains(".m3u8", ignoreCase = true) ||
             item.mediaType == MediaType.STREAM_HLS
         ) {
-            HlsDownloader.start(context, item)
+            HlsDownloader.start(context, item, notifyStarted)
             return
         }
         try {
@@ -57,11 +57,13 @@ object MediaDownloader {
             val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
             if (manager != null) {
                 manager.enqueue(request)
-                Toast.makeText(
-                    context,
-                    context.getString(R.string.browser_download_started, fullFileName),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                if (notifyStarted) {
+                    Toast.makeText(
+                        context,
+                        context.getString(R.string.browser_download_started, fullFileName),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
             } else {
                 Toast.makeText(
                     context,
