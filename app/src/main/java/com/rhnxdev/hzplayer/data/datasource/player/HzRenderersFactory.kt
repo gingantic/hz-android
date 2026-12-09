@@ -122,12 +122,13 @@ class HzRenderersFactory(
             eventListener,
             out,
         )
-        // Shares the factory's AudioSink, so the EQ processor and the audio
-        // delay wrapper apply to FFmpeg-decoded PCM too. Ordered like video:
-        // fallback by default, first in preferFfmpeg mode.
+        // FFmpeg-first for audio even in EXO_PLAYER mode: in-process decode avoids
+        // the codec service + binder + buffer-pool cost per PCM buffer (~2x audio
+        // CPU on weak SoCs). MediaCodec stays the fallback and handles DRM;
+        // gapless trim is unaffected (DecoderAudioRenderer forwards encoder delay).
         if (FfmpegLibrary.isAvailable()) {
             val ffmpegRenderer = FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
-            if (preferFfmpeg) out.add(insertIndex, ffmpegRenderer) else out.add(ffmpegRenderer)
+            out.add(insertIndex, ffmpegRenderer)
         }
     }
 
